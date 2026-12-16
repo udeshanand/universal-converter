@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Universal File &amp; Photo Converter</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="bg-glow bg-glow-1"></div>
+  <div class="bg-glow bg-glow-2"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">⇄</div>
+      <div>
+        <h1>UniConvert</h1>
+        <p class="subtitle">All-in-one File, Document, Data &amp; Photo Converter</p>
+      </div>
+    </div>
+    <button id="themeToggle" class="btn-ghost" type="button" title="Toggle theme">🌙 Dark</button>
+  </header>
+
+  <main class="container">
+    <section class="category-strip" id="categoryStrip">
+      <div class="cat-pill"><span>🖼️</span> Photos &amp; Images</div>
+      <div class="cat-pill"><span>📄</span> PDF &amp; Word Docs</div>
+      <div class="cat-pill"><span>📊</span> CSV, Excel &amp; JSON</div>
+      <div class="cat-pill" id="mediaPill"><span>🎬</span> Audio &amp; Video</div>
+    </section>
+
+    <section class="card converter-card">
+      <div id="dropZone" class="drop-zone" tabindex="0">
+        <input id="fileInput" type="file" multiple hidden />
+        <div class="drop-icon">📁</div>
+        <h2>Drop your files or photos here</h2>
+        <p>or <button id="browseBtn" class="link-btn" type="button">browse from your computer</button></p>
+        <p class="hint">Supports PDF, DOCX, TXT, MD, HTML, PNG, JPG, WEBP, HEIC, CSV, XLSX, JSON, YAML, XML, MP3, WAV, MP4, GIF &amp; more</p>
+      </div>
+
+      <div id="fileListWrap" class="file-list-wrap hidden">
+        <div class="section-header">
+          <h3>Selected Files (<span id="fileCount">0</span>)</h3>
+          <button id="clearFilesBtn" class="btn-text" type="button">Clear all</button>
+        </div>
+        <ul id="fileList" class="file-list"></ul>
+      </div>
+
+      <div id="targetSection" class="target-section hidden">
+        <h3>Convert To</h3>
+        <div id="targetGrid" class="target-grid"></div>
+        <p id="targetHint" class="hint"></p>
+      </div>
+
+      <div id="optionsSection" class="options-section hidden">
+        <div class="options-grid">
+          <div class="opt-group" id="qualityGroup">
+            <label for="qualityInput">Photo Quality: <strong id="qualityVal">90</strong>%</label>
+            <input id="qualityInput" type="range" min="10" max="100" value="90" />
+          </div>
+          <div class="opt-group" id="resizeGroup">
+            <label>Resize (optional px)</label>
+            <div class="inline-inputs">
+              <input id="widthInput" type="number" min="1" placeholder="Width" />
+              <span>×</span>
+              <input id="heightInput" type="number" min="1" placeholder="Height" />
+            </div>
+            <label class="checkbox-row">
+              <input id="keepAspectInput" type="checkbox" checked />
+              <span>Keep aspect ratio</span>
+            </label>
+          </div>
+          <div class="opt-group hidden" id="dpiGroup">
+            <label for="dpiInput">PDF Page Render DPI</label>
+            <select id="dpiInput">
+              <option value="100">100 DPI (Fast)</option>
+              <option value="150" selected>150 DPI (Balanced)</option>
+              <option value="300">300 DPI (High Res)</option>
+            </select>
+          </div>
+          <div class="opt-group hidden" id="mergeGroup">
+            <label class="checkbox-row">
+              <input id="mergePdfInput" type="checkbox" checked />
+              <span>Merge all selected photos into 1 PDF</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div id="actionBar" class="action-bar hidden">
+        <button id="convertBtn" class="btn-primary" type="button" disabled>
+          Convert &amp; Download
+        </button>
+      </div>
+
+      <div id="statusBox" class="status-box hidden" role="status"></div>
+    </section>
+
+    <section class="card supported-card">
+      <h3>Supported Conversions</h3>
+      <div id="supportedMatrix" class="supported-matrix"></div>
+    </section>
+  </main>
+
+  <script src="./config.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

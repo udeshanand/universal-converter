@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: uniconvert-api
+    runtime: docker
+    rootDir: backend
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: ALLOWED_ORIGINS
+        value: "*"
