@@ -1,27 +1,32 @@
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .data_converter import DATA_EXTENSIONS, DATA_TARGETS, convert_data
-from .document_converter import (
-    DOCUMENT_EXTENSIONS,
-    DOCUMENT_TARGETS_BY_SRC,
-    convert_document,
-)
-from .image_converter import (
-    IMAGE_EXTENSIONS,
-    IMAGE_TARGETS,
-    convert_image,
-    convert_multiple_images_to_pdf,
-)
-from .media_converter import (
-    AUDIO_EXTENSIONS,
-    AUDIO_TARGETS,
-    MEDIA_EXTENSIONS,
-    VIDEO_EXTENSIONS,
-    VIDEO_TARGETS,
-    convert_media,
-    find_ffmpeg,
-)
+from .media_converter import find_ffmpeg
+
+IMAGE_EXTENSIONS = {
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif", "ico",
+    "heic", "heif", "avif",
+}
+IMAGE_TARGETS = ["png", "jpg", "webp", "bmp", "gif", "tiff", "ico", "pdf"]
+
+DOCUMENT_EXTENSIONS = {"pdf", "docx", "txt", "md", "html", "htm"}
+DOCUMENT_TARGETS_BY_SRC = {
+    "pdf": ["docx", "txt", "md", "html", "png", "jpg"],
+    "docx": ["pdf", "txt", "md", "html"],
+    "txt": ["pdf", "docx", "md", "html"],
+    "md": ["pdf", "docx", "html", "txt"],
+    "html": ["pdf", "docx", "md", "txt"],
+    "htm": ["pdf", "docx", "md", "txt"],
+}
+
+DATA_EXTENSIONS = {"csv", "xlsx", "xls", "json", "yaml", "yml", "xml"}
+DATA_TARGETS = ["csv", "xlsx", "json", "yaml", "xml", "html"]
+
+AUDIO_EXTENSIONS = {"mp3", "wav", "ogg", "flac", "aac", "m4a", "wma"}
+VIDEO_EXTENSIONS = {"mp4", "webm", "mkv", "avi", "mov", "flv", "wmv"}
+MEDIA_EXTENSIONS = AUDIO_EXTENSIONS | VIDEO_EXTENSIONS
+AUDIO_TARGETS = ["mp3", "wav", "ogg", "flac", "aac", "m4a"]
+VIDEO_TARGETS = ["mp4", "webm", "mkv", "avi", "mov", "gif", "mp3", "wav"]
 
 
 def _build_registry() -> Dict[str, Any]:
@@ -93,16 +98,30 @@ def convert_file(
 
     output_path = output_dir / f"{input_path.stem}.{target_ext}"
 
+    # Lazy-import converter modules to keep baseline RAM low (critical on 512MB containers)
     if src_ext in IMAGE_EXTENSIONS:
+        from .image_converter import convert_image
         return convert_image(input_path, target_ext, output_path, options)
     if src_ext in DOCUMENT_EXTENSIONS:
+        from .document_converter import convert_document
         return convert_document(input_path, target_ext, output_path, options)
     if src_ext in DATA_EXTENSIONS:
+        from .data_converter import convert_data
         return convert_data(input_path, target_ext, output_path, options)
     if src_ext in MEDIA_EXTENSIONS:
+        from .media_converter import convert_media
         return convert_media(input_path, target_ext, output_path, options)
 
     raise ValueError(f"No converter registered for .{src_ext}")
+
+
+def convert_multiple_images_to_pdf(
+    input_paths: List[Path],
+    output_path: Path,
+    options: Optional[Dict[str, Any]] = None,
+) -> Path:
+    from .image_converter import convert_multiple_images_to_pdf as _merge_pdf
+    return _merge_pdf(input_paths, output_path, options)
 
 
 __all__ = [
@@ -110,4 +129,5 @@ __all__ = [
     "get_supported_targets",
     "convert_file",
     "convert_multiple_images_to_pdf",
+    "IMAGE_EXTENSIONS",
 ]

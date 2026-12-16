@@ -1,4 +1,7 @@
 import html as html_lib
+import io
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -7,7 +10,7 @@ import fitz  # PyMuPDF
 import markdown as md_lib
 from bs4 import BeautifulSoup
 from docx import Document as DocxDocument
-from pdf2docx import Converter as Pdf2DocxConverter
+from docx.shared import Inches
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -177,6 +180,57 @@ def _html_to_blocks(html_text: str) -> List[Dict[str, Any]]:
     return blocks
 
 
+def _pdf_to_docx_lightweight(input_path: Path, output_path: Path) -> None:
+    """Low-memory fallback PDF -> DOCX converter using PyMuPDF + python-docx."""
+    docx_doc = DocxDocument()
+    with fitz.open(str(input_path)) as pdf_doc:
+        for page_idx, page in enumerate(pdf_doc):
+            if page_idx > 0:
+                docx_doc.add_page_break()
+
+            blocks = page.get_text("blocks")
+            # Sort top-to-bottom, left-to-right
+            blocks.sort(key=lambda b: (round(b[1], 1), round(b[0], 1)))
+            for b in blocks:
+                if b[6] == 0:  # text block
+                    txt = (b[4] or "").strip()
+                    if txt:
+                        docx_doc.add_paragraph(txt)
+
+            # Extract embedded images if text was sparse (e.g. scanned PDF)
+            if not page.get_text("text").strip():
+                pix = page.get_pixmap(dpi=120)
+                img_stream = io.BytesIO(pix.tobytes("png"))
+                docx_doc.add_picture(img_stream, width=Inches(6.0))
+
+    docx_doc.save(str(output_path))
+
+
+def _convert_pdf_to_docx_safe(input_path: Path, output_path: Path) -> None:
+    """Run pdf2docx in an isolated subprocess; fall back to lightweight extraction on OOM/error."""
+    script = (
+        "import sys; "
+        "from pdf2docx import Converter; "
+        "cv = Converter(sys.argv[1]); "
+        "cv.convert(sys.argv[2]); "
+        "cv.close()"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(input_path), str(output_path)],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        if proc.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0:
+            return
+    except Exception:
+        pass
+
+    # Fallback if pdf2docx was killed (e.g. 512MB OOM on Render Free tier) or timed out
+    _pdf_to_docx_lightweight(input_path, output_path)
+
+
 def convert_document(
     input_path: Path,
     target_ext: str,
@@ -191,11 +245,7 @@ def convert_document(
     # --- PDF source ---
     if src_ext == "pdf":
         if target_ext == "docx":
-            cv = Pdf2DocxConverter(str(input_path))
-            try:
-                cv.convert(str(output_path))
-            finally:
-                cv.close()
+            _convert_pdf_to_docx_safe(input_path, output_path)
             return output_path
 
         if target_ext in ("txt", "md", "html"):

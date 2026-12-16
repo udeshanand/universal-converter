@@ -20,10 +20,10 @@ except ImportError:
 
 from converters import (
     FORMAT_REGISTRY,
+    IMAGE_EXTENSIONS,
     convert_file,
     convert_multiple_images_to_pdf,
 )
-from converters.image_converter import IMAGE_EXTENSIONS
 
 BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_DIR = BASE_DIR.parent / "frontend"
