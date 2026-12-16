@@ -1,12 +1,15 @@
 import gc
 import os
+import re
 import shutil
 import tempfile
+import time
 import zipfile
+from collections import defaultdict, deque
 from pathlib import Path
-from typing import List, Optional
+from typing import Deque, Dict, List, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -43,6 +46,48 @@ app.add_middleware(
 )
 
 
+MAX_FILE_SIZE_MB = int(os.getenv("MAX_FILE_SIZE_MB", "25"))
+MAX_TOTAL_SIZE_MB = int(os.getenv("MAX_TOTAL_SIZE_MB", "50"))
+MAX_FILES_PER_REQUEST = int(os.getenv("MAX_FILES_PER_REQUEST", "20"))
+RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "30"))
+CHUNK_SIZE = 1024 * 1024  # 1 MB
+
+_rate_buckets: Dict[str, Deque[float]] = defaultdict(deque)
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
+
+
+def _check_rate_limit(request: Request) -> None:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    client_ip = (forwarded.split(",")[0].strip() if forwarded else None) or (
+        request.client.host if request.client else "unknown"
+    )
+    now = time.monotonic()
+    bucket = _rate_buckets[client_ip]
+    while bucket and now - bucket[0] > 60.0:
+        bucket.popleft()
+    if len(bucket) >= RATE_LIMIT_PER_MIN:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded ({RATE_LIMIT_PER_MIN} requests/minute). Please wait a moment.",
+        )
+    bucket.append(now)
+
+
+def _sanitize_filename(raw_name: Optional[str], idx: int) -> str:
+    base = Path(raw_name or f"file_{idx}").name
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", Path(base).stem)[:100] or f"file_{idx}"
+    ext = re.sub(r"[^A-Za-z0-9]", "", Path(base).suffix.lower().lstrip("."))[:12]
+    return f"{stem}.{ext}" if ext else stem
+
+
 def _cleanup_dir(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
     gc.collect()
@@ -61,11 +106,19 @@ if not FRONTEND_DIR.exists():
 
 @app.get("/api/formats")
 async def get_formats():
-    return FORMAT_REGISTRY
+    return {
+        **FORMAT_REGISTRY,
+        "limits": {
+            "max_file_size_mb": MAX_FILE_SIZE_MB,
+            "max_total_size_mb": MAX_TOTAL_SIZE_MB,
+            "max_files": MAX_FILES_PER_REQUEST,
+        },
+    }
 
 
 @app.post("/api/convert")
 async def convert_endpoint(
+    request: Request,
     files: List[UploadFile] = File(...),
     target_format: str = Form(...),
     quality: Optional[int] = Form(90),
@@ -75,10 +128,21 @@ async def convert_endpoint(
     dpi: int = Form(150),
     merge_images_pdf: bool = Form(False),
 ):
+    _check_rate_limit(request)
+
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
+    if len(files) > MAX_FILES_PER_REQUEST:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Too many files. Maximum {MAX_FILES_PER_REQUEST} files per request.",
+        )
 
-    target_ext = target_format.lower().lstrip(".")
+    target_ext = re.sub(r"[^a-z0-9]", "", target_format.lower().lstrip("."))
+    max_file_bytes = MAX_FILE_SIZE_MB * 1024 * 1024
+    max_total_bytes = MAX_TOTAL_SIZE_MB * 1024 * 1024
+    total_bytes = 0
+
     work_dir = Path(tempfile.mkdtemp(prefix="ufc_"))
     in_dir = work_dir / "in"
     out_dir = work_dir / "out"
@@ -86,22 +150,44 @@ async def convert_endpoint(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     options = {
-        "quality": quality if quality is not None else 90,
+        "quality": max(1, min(100, quality if quality is not None else 90)),
         "width": width,
         "height": height,
         "keep_aspect": keep_aspect,
-        "dpi": dpi,
+        "dpi": max(50, min(600, dpi)),
     }
 
     try:
         saved_inputs: List[Path] = []
         for idx, upload in enumerate(files):
-            filename = Path(upload.filename or f"file_{idx}").name
+            filename = _sanitize_filename(upload.filename, idx)
+            src_ext = Path(filename).suffix.lower().lstrip(".")
+            if src_ext not in FORMAT_REGISTRY["formats"]:
+                raise ValueError(f"Unsupported input file type: .{src_ext or 'unknown'}")
+
             dest = in_dir / filename
             if dest.exists():
                 dest = in_dir / f"{dest.stem}_{idx}{dest.suffix}"
+
+            file_bytes = 0
             with open(dest, "wb") as f:
-                shutil.copyfileobj(upload.file, f)
+                while chunk := await upload.read(CHUNK_SIZE):
+                    file_bytes += len(chunk)
+                    total_bytes += len(chunk)
+                    if file_bytes > max_file_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"{filename} exceeds the {MAX_FILE_SIZE_MB} MB per-file limit.",
+                        )
+                    if total_bytes > max_total_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Total upload exceeds the {MAX_TOTAL_SIZE_MB} MB limit.",
+                        )
+                    f.write(chunk)
+
+            if file_bytes == 0:
+                raise ValueError(f"{filename} is empty.")
             saved_inputs.append(dest)
 
         # Special mode: merge multiple photos into one PDF
@@ -147,6 +233,9 @@ async def convert_endpoint(
             background=BackgroundTask(_cleanup_dir, work_dir),
         )
 
+    except HTTPException:
+        _cleanup_dir(work_dir)
+        raise
     except ValueError as exc:
         _cleanup_dir(work_dir)
         raise HTTPException(status_code=400, detail=str(exc)) from exc

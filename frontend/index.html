@@ -3,103 +3,153 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Universal File &amp; Photo Converter</title>
-  <link rel="icon" href="data:," />
+  <title>UniConvert — Modern File &amp; Photo Studio</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <div class="bg-glow bg-glow-1"></div>
-  <div class="bg-glow bg-glow-2"></div>
+  <div class="mesh-bg" aria-hidden="true">
+    <div class="blob blob-1"></div>
+    <div class="blob blob-2"></div>
+    <div class="blob blob-3"></div>
+  </div>
 
-  <header class="topbar">
-    <div class="brand">
-      <div class="brand-icon" aria-hidden="true">⇄</div>
-      <div>
-        <h1>UniConvert</h1>
-        <p class="subtitle">All-in-one File, Document, Data &amp; Photo Converter</p>
+  <header class="navbar">
+    <div class="nav-inner">
+      <a class="brand" href="./">
+        <img src="./favicon.svg" alt="UniConvert logo" class="brand-logo" />
+        <div>
+          <span class="brand-name">UniConvert</span>
+          <span class="brand-tag">Studio</span>
+        </div>
+      </a>
+
+      <div class="nav-actions">
+        <span class="security-pill" title="Files are processed in isolated temp storage and deleted immediately">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          Auto-Deleted &amp; Private
+        </span>
+        <button id="themeToggle" class="theme-btn" type="button" aria-label="Toggle theme">
+          <span id="themeIcon">☀️</span>
+        </button>
       </div>
     </div>
-    <button id="themeToggle" class="btn-ghost" type="button" title="Toggle theme">🌙 Dark</button>
   </header>
 
-  <main class="container">
-    <section class="category-strip" id="categoryStrip">
-      <div class="cat-pill"><span>🖼️</span> Photos &amp; Images</div>
-      <div class="cat-pill"><span>📄</span> PDF &amp; Word Docs</div>
-      <div class="cat-pill"><span>📊</span> CSV, Excel &amp; JSON</div>
-      <div class="cat-pill" id="mediaPill"><span>🎬</span> Audio &amp; Video</div>
+  <main class="shell">
+    <section class="hero">
+      <div class="hero-badge">Universal Converter · Free &amp; Instant</div>
+      <h1>Convert any document, photo, or data file in seconds.</h1>
+      <p class="hero-sub">
+        PDF to Word, HEIC &amp; PNG to JPG/WEBP, CSV to Excel/JSON, and Audio/Video—processed securely and wiped automatically.
+      </p>
+
+      <div class="steps-bar" aria-label="Conversion steps">
+        <div class="step-chip active" id="step1Chip"><span class="step-num">1</span> Upload</div>
+        <div class="step-line"></div>
+        <div class="step-chip" id="step2Chip"><span class="step-num">2</span> Choose Format</div>
+        <div class="step-line"></div>
+        <div class="step-chip" id="step3Chip"><span class="step-num">3</span> Download</div>
+      </div>
     </section>
 
-    <section class="card converter-card">
+    <section class="workspace-card">
       <div id="dropZone" class="drop-zone" tabindex="0">
         <input id="fileInput" type="file" multiple hidden />
-        <div class="drop-icon">📁</div>
-        <h2>Drop your files or photos here</h2>
-        <p>or <button id="browseBtn" class="link-btn" type="button">browse from your computer</button></p>
-        <p class="hint">Supports PDF, DOCX, TXT, MD, HTML, PNG, JPG, WEBP, HEIC, CSV, XLSX, JSON, YAML, XML, MP3, WAV, MP4, GIF &amp; more</p>
-      </div>
-
-      <div id="fileListWrap" class="file-list-wrap hidden">
-        <div class="section-header">
-          <h3>Selected Files (<span id="fileCount">0</span>)</h3>
-          <button id="clearFilesBtn" class="btn-text" type="button">Clear all</button>
+        <div class="upload-ring">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
         </div>
-        <ul id="fileList" class="file-list"></ul>
+        <h2>Drop files or photos here</h2>
+        <p class="drop-sub">
+          or <button id="browseBtn" class="browse-link" type="button">browse from your device</button>
+        </p>
+        <div class="limit-tags" id="limitTags">
+          <span>Max 25 MB / file</span>
+          <span>Up to 20 files</span>
+          <span>Batch ZIP &amp; Photo-to-PDF</span>
+        </div>
       </div>
 
-      <div id="targetSection" class="target-section hidden">
-        <h3>Convert To</h3>
-        <div id="targetGrid" class="target-grid"></div>
-        <p id="targetHint" class="hint"></p>
+      <div id="fileListWrap" class="panel-block hidden">
+        <div class="block-head">
+          <h3>Selected Files <span class="count-pill" id="fileCount">0</span></h3>
+          <button id="clearFilesBtn" class="clear-btn" type="button">Clear all</button>
+        </div>
+        <ul id="fileList" class="file-grid"></ul>
       </div>
 
-      <div id="optionsSection" class="options-section hidden">
+      <div id="targetSection" class="panel-block hidden">
+        <div class="block-head">
+          <h3>Convert To</h3>
+          <span id="targetHint" class="muted-note"></span>
+        </div>
+        <div id="targetGrid" class="format-pills"></div>
+      </div>
+
+      <div id="optionsSection" class="options-card hidden">
         <div class="options-grid">
-          <div class="opt-group" id="qualityGroup">
-            <label for="qualityInput">Photo Quality: <strong id="qualityVal">90</strong>%</label>
+          <div class="opt-item" id="qualityGroup">
+            <div class="opt-label-row">
+              <label for="qualityInput">Photo Quality</label>
+              <span class="opt-value"><strong id="qualityVal">90</strong>%</span>
+            </div>
             <input id="qualityInput" type="range" min="10" max="100" value="90" />
           </div>
-          <div class="opt-group" id="resizeGroup">
+
+          <div class="opt-item" id="resizeGroup">
             <label>Resize (optional px)</label>
-            <div class="inline-inputs">
+            <div class="dim-row">
               <input id="widthInput" type="number" min="1" placeholder="Width" />
               <span>×</span>
               <input id="heightInput" type="number" min="1" placeholder="Height" />
             </div>
-            <label class="checkbox-row">
+            <label class="toggle-row">
               <input id="keepAspectInput" type="checkbox" checked />
               <span>Keep aspect ratio</span>
             </label>
           </div>
-          <div class="opt-group hidden" id="dpiGroup">
-            <label for="dpiInput">PDF Page Render DPI</label>
+
+          <div class="opt-item hidden" id="dpiGroup">
+            <label for="dpiInput">PDF Page DPI</label>
             <select id="dpiInput">
               <option value="100">100 DPI (Fast)</option>
               <option value="150" selected>150 DPI (Balanced)</option>
               <option value="300">300 DPI (High Res)</option>
             </select>
           </div>
-          <div class="opt-group hidden" id="mergeGroup">
-            <label class="checkbox-row">
+
+          <div class="opt-item hidden" id="mergeGroup">
+            <label class="toggle-row">
               <input id="mergePdfInput" type="checkbox" checked />
-              <span>Merge all selected photos into 1 PDF</span>
+              <span>Merge all photos into 1 PDF</span>
             </label>
           </div>
         </div>
       </div>
 
       <div id="actionBar" class="action-bar hidden">
-        <button id="convertBtn" class="btn-primary" type="button" disabled>
-          Convert &amp; Download
+        <button id="convertBtn" class="convert-btn" type="button" disabled>
+          <span>Convert &amp; Download</span>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
         </button>
       </div>
 
-      <div id="statusBox" class="status-box hidden" role="status"></div>
+      <div id="statusBox" class="status-banner hidden" role="status"></div>
     </section>
 
-    <section class="card supported-card">
-      <h3>Supported Conversions</h3>
-      <div id="supportedMatrix" class="supported-matrix"></div>
+    <section class="bento-section">
+      <div class="bento-head">
+        <h3>Supported Formats</h3>
+        <span class="muted-note">Auto-detected on upload</span>
+      </div>
+      <div id="supportedMatrix" class="bento-grid"></div>
     </section>
   </main>
 

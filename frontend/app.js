@@ -25,30 +25,39 @@ const convertBtn = document.getElementById("convertBtn");
 const statusBox = document.getElementById("statusBox");
 const supportedMatrix = document.getElementById("supportedMatrix");
 const themeToggle = document.getElementById("themeToggle");
-const mediaPill = document.getElementById("mediaPill");
+const themeIcon = document.getElementById("themeIcon");
+const limitTags = document.getElementById("limitTags");
+const step1Chip = document.getElementById("step1Chip");
+const step2Chip = document.getElementById("step2Chip");
+const step3Chip = document.getElementById("step3Chip");
 
 const API_BASE = ((window.APP_CONFIG && window.APP_CONFIG.API_BASE_URL) || "").replace(/\/$/, "");
 
-let registry = { ffmpeg_available: false, formats: {} };
+let registry = { ffmpeg_available: false, formats: {}, limits: null };
 let selectedFiles = [];
 let selectedTarget = null;
+let objectUrls = [];
 
 async function loadFormats() {
   try {
     const res = await fetch(`${API_BASE}/api/formats`);
     registry = await res.json();
-    if (!registry.ffmpeg_available) {
-      mediaPill.style.display = "none";
+    if (registry.limits) {
+      limitTags.innerHTML = `
+        <span>Max ${registry.limits.max_file_size_mb} MB / file</span>
+        <span>Up to ${registry.limits.max_files} files</span>
+        <span>Batch ZIP &amp; Photo-to-PDF</span>
+      `;
     }
     renderSupportedMatrix();
   } catch (err) {
-    showStatus("Failed to load supported formats from server.", "error");
+    showStatus("Could not reach conversion server. If on Render Free tier, wait ~30s and refresh.", "error");
   }
 }
 
 function renderSupportedMatrix() {
   const byCat = { image: [], document: [], data: [], audio: [], video: [] };
-  for (const [ext, info] of Object.entries(registry.formats)) {
+  for (const [ext, info] of Object.entries(registry.formats || {})) {
     if (byCat[info.category]) byCat[info.category].push(ext.toUpperCase());
   }
   const labels = {
@@ -79,6 +88,12 @@ function formatSize(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function setStep(step) {
+  step1Chip.classList.toggle("active", step >= 1);
+  step2Chip.classList.toggle("active", step >= 2);
+  step3Chip.classList.toggle("active", step >= 3);
+}
+
 function addFiles(files) {
   for (const f of files) {
     selectedFiles.push(f);
@@ -86,7 +101,13 @@ function addFiles(files) {
   renderFiles();
 }
 
+function clearThumbUrls() {
+  objectUrls.forEach((u) => URL.revokeObjectURL(u));
+  objectUrls = [];
+}
+
 function renderFiles() {
+  clearThumbUrls();
   fileList.innerHTML = "";
   fileCount.textContent = selectedFiles.length;
 
@@ -96,21 +117,34 @@ function renderFiles() {
     optionsSection.classList.add("hidden");
     actionBar.classList.add("hidden");
     selectedTarget = null;
+    setStep(1);
     return;
   }
 
+  setStep(2);
   fileListWrap.classList.remove("hidden");
+
   selectedFiles.forEach((f, idx) => {
     const ext = getExt(f.name);
     const info = registry.formats[ext];
     const cat = info ? info.category : "unsupported";
+    const isPreviewable = f.type.startsWith("image/") && f.size < 10 * 1024 * 1024;
+    let mediaEl = `<span class="badge">${ext || "?"}</span>`;
+    if (isPreviewable) {
+      const thumbUrl = URL.createObjectURL(f);
+      objectUrls.push(thumbUrl);
+      mediaEl = `<img src="${thumbUrl}" alt="" class="thumb" />`;
+    }
+
     const li = document.createElement("li");
     li.className = "file-item";
     li.innerHTML = `
       <div class="file-meta">
-        <span class="badge">${ext || "?"}</span>
-        <span class="file-name" title="${f.name}">${f.name}</span>
-        <span class="file-size">(${formatSize(f.size)} · ${cat})</span>
+        ${mediaEl}
+        <div class="file-text">
+          <span class="file-name" title="${f.name}">${f.name}</span>
+          <span class="file-size">${formatSize(f.size)} · ${cat}</span>
+        </div>
       </div>
       <button class="remove-btn" type="button" data-idx="${idx}" title="Remove">✕</button>
     `;
@@ -144,8 +178,7 @@ function computeCommonTargets() {
   actionBar.classList.remove("hidden");
 
   if (common.length === 0) {
-    targetHint.textContent =
-      "No common output format found for the selected files. Try selecting files of the same category.";
+    targetHint.textContent = "No common output format for these files.";
     selectedTarget = null;
     convertBtn.disabled = true;
     optionsSection.classList.add("hidden");
@@ -154,8 +187,8 @@ function computeCommonTargets() {
 
   targetHint.textContent =
     selectedFiles.length > 1
-      ? "Multiple files will be bundled into a ZIP archive (or 1 PDF if merging photos)."
-      : "Choose your desired output format.";
+      ? "Multiple files bundle into a ZIP (or 1 PDF for photos)."
+      : "Pick your output format";
 
   if (!common.includes(selectedTarget)) {
     selectedTarget = common[0];
@@ -206,7 +239,7 @@ function updateOptionsVisibility() {
 
 function showStatus(msg, type = "info") {
   statusBox.textContent = msg;
-  statusBox.className = `status-box ${type}`;
+  statusBox.className = `status-banner ${type}`;
   statusBox.classList.remove("hidden");
 }
 
@@ -214,8 +247,8 @@ async function handleConvert() {
   if (!selectedFiles.length || !selectedTarget) return;
 
   convertBtn.disabled = true;
-  convertBtn.textContent = "Converting...";
-  showStatus("Converting your file(s), please wait...", "info");
+  convertBtn.querySelector("span").textContent = "Converting...";
+  showStatus("Converting your file(s) securely...", "info");
 
   const formData = new FormData();
   selectedFiles.forEach((f) => formData.append("files", f));
@@ -251,16 +284,16 @@ async function handleConvert() {
     a.remove();
     URL.revokeObjectURL(url);
 
+    setStep(3);
     showStatus(`Done! Downloaded ${filename}`, "success");
   } catch (err) {
     showStatus(`Conversion failed: ${err.message}`, "error");
   } finally {
     convertBtn.disabled = false;
-    convertBtn.textContent = "Convert & Download";
+    convertBtn.querySelector("span").textContent = "Convert & Download";
   }
 }
 
-// Event listeners
 browseBtn.addEventListener("click", (e) => {
   e.stopPropagation();
   fileInput.click();
@@ -296,7 +329,7 @@ convertBtn.addEventListener("click", handleConvert);
 
 themeToggle.addEventListener("click", () => {
   document.body.classList.toggle("light");
-  themeToggle.textContent = document.body.classList.contains("light") ? "☀️ Light" : "🌙 Dark";
+  themeIcon.textContent = document.body.classList.contains("light") ? "🌙" : "☀️";
 });
 
 loadFormats();
