@@ -1,3 +1,4 @@
+import gc
 import os
 import shutil
 import tempfile
@@ -30,7 +31,7 @@ FRONTEND_DIR = BASE_DIR.parent / "frontend"
 app = FastAPI(title="Universal File & Photo Converter API", version="1.0.0")
 
 allowed_origins_raw = os.getenv("ALLOWED_ORIGINS", "*")
-allowed_origins = [o.strip() for o in allowed_origins_raw.split(",") if o.strip()]
+allowed_origins = [o.strip().rstrip("/") for o in allowed_origins_raw.split(",") if o.strip()]
 
 app.add_middleware(
     CORSMiddleware,
@@ -44,6 +45,7 @@ app.add_middleware(
 
 def _cleanup_dir(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
+    gc.collect()
 
 
 @app.get("/health")
