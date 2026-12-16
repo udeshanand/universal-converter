@@ -1,20 +1,11 @@
 import html as html_lib
 import io
+import os
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-
-import fitz  # PyMuPDF
-import markdown as md_lib
-from bs4 import BeautifulSoup
-from docx import Document as DocxDocument
-from docx.shared import Inches
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import letter
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 
 DOCUMENT_EXTENSIONS = {"pdf", "docx", "txt", "md", "html", "htm"}
@@ -31,6 +22,11 @@ DOCUMENT_TARGETS_BY_SRC = {
 
 def _render_paragraphs_to_pdf(blocks: List[Dict[str, Any]], output_path: Path) -> None:
     """Render structured blocks (headings, paragraphs, tables) into a clean PDF."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
     doc = SimpleDocTemplate(
         str(output_path),
         pagesize=letter,
@@ -111,6 +107,7 @@ def _render_paragraphs_to_pdf(blocks: List[Dict[str, Any]], output_path: Path) -
 
 
 def _docx_to_blocks(input_path: Path) -> List[Dict[str, Any]]:
+    from docx import Document as DocxDocument
     docx_doc = DocxDocument(str(input_path))
     blocks: List[Dict[str, Any]] = []
 
@@ -135,6 +132,7 @@ def _docx_to_blocks(input_path: Path) -> List[Dict[str, Any]]:
 
 
 def _text_to_docx(text: str, output_path: Path) -> None:
+    from docx import Document as DocxDocument
     doc = DocxDocument()
     for line in text.splitlines():
         doc.add_paragraph(line)
@@ -142,6 +140,7 @@ def _text_to_docx(text: str, output_path: Path) -> None:
 
 
 def _markdown_to_docx(md_text: str, output_path: Path) -> None:
+    from docx import Document as DocxDocument
     doc = DocxDocument()
     for line in md_text.splitlines():
         stripped = line.strip()
@@ -157,6 +156,7 @@ def _markdown_to_docx(md_text: str, output_path: Path) -> None:
 
 
 def _html_to_blocks(html_text: str) -> List[Dict[str, Any]]:
+    from bs4 import BeautifulSoup
     soup = BeautifulSoup(html_text, "lxml")
     blocks: List[Dict[str, Any]] = []
     body = soup.body or soup
@@ -181,7 +181,11 @@ def _html_to_blocks(html_text: str) -> List[Dict[str, Any]]:
 
 
 def _pdf_to_docx_lightweight(input_path: Path, output_path: Path) -> None:
-    """Low-memory fallback PDF -> DOCX converter using PyMuPDF + python-docx."""
+    """Low-memory PDF -> DOCX converter using PyMuPDF + python-docx (safe for 512MB containers)."""
+    import fitz
+    from docx import Document as DocxDocument
+    from docx.shared import Inches
+
     docx_doc = DocxDocument()
     with fitz.open(str(input_path)) as pdf_doc:
         for page_idx, page in enumerate(pdf_doc):
@@ -189,16 +193,17 @@ def _pdf_to_docx_lightweight(input_path: Path, output_path: Path) -> None:
                 docx_doc.add_page_break()
 
             blocks = page.get_text("blocks")
-            # Sort top-to-bottom, left-to-right
             blocks.sort(key=lambda b: (round(b[1], 1), round(b[0], 1)))
+            has_text = False
             for b in blocks:
                 if b[6] == 0:  # text block
                     txt = (b[4] or "").strip()
                     if txt:
+                        has_text = True
                         docx_doc.add_paragraph(txt)
 
-            # Extract embedded images if text was sparse (e.g. scanned PDF)
-            if not page.get_text("text").strip():
+            # For scanned/image-only pages, embed a rendered page image
+            if not has_text:
                 pix = page.get_pixmap(dpi=120)
                 img_stream = io.BytesIO(pix.tobytes("png"))
                 docx_doc.add_picture(img_stream, width=Inches(6.0))
@@ -207,7 +212,15 @@ def _pdf_to_docx_lightweight(input_path: Path, output_path: Path) -> None:
 
 
 def _convert_pdf_to_docx_safe(input_path: Path, output_path: Path) -> None:
-    """Run pdf2docx in an isolated subprocess; fall back to lightweight extraction on OOM/error."""
+    """Use lightweight converter on 512MB Render containers; pdf2docx subprocess elsewhere."""
+    low_mem = (
+        os.getenv("LOW_MEMORY_MODE", "").lower() == "true"
+        or os.getenv("RENDER", "").lower() == "true"
+    )
+    if low_mem:
+        _pdf_to_docx_lightweight(input_path, output_path)
+        return
+
     script = (
         "import sys; "
         "from pdf2docx import Converter; "
@@ -227,7 +240,6 @@ def _convert_pdf_to_docx_safe(input_path: Path, output_path: Path) -> None:
     except Exception:
         pass
 
-    # Fallback if pdf2docx was killed (e.g. 512MB OOM on Render Free tier) or timed out
     _pdf_to_docx_lightweight(input_path, output_path)
 
 
@@ -249,6 +261,7 @@ def convert_document(
             return output_path
 
         if target_ext in ("txt", "md", "html"):
+            import fitz
             with fitz.open(str(input_path)) as pdf_doc:
                 if target_ext == "html":
                     pages_html = [page.get_text("html") for page in pdf_doc]
@@ -260,6 +273,7 @@ def convert_document(
             return output_path
 
         if target_ext in ("png", "jpg", "jpeg"):
+            import fitz
             dpi = int(options.get("dpi", 150))
             fmt = "png" if target_ext == "png" else "jpeg"
             with fitz.open(str(input_path)) as pdf_doc:
@@ -347,6 +361,7 @@ def convert_document(
 
     # --- MD source ---
     if src_ext == "md":
+        import markdown as md_lib
         md_text = input_path.read_text(encoding="utf-8", errors="replace")
         if target_ext == "html":
             body_html = md_lib.markdown(md_text, extensions=["tables", "fenced_code"])
@@ -356,6 +371,7 @@ def convert_document(
             )
             return output_path
         if target_ext == "txt":
+            from bs4 import BeautifulSoup
             soup = BeautifulSoup(md_lib.markdown(md_text), "lxml")
             output_path.write_text(soup.get_text("\n"), encoding="utf-8")
             return output_path
@@ -376,6 +392,7 @@ def convert_document(
             _render_paragraphs_to_pdf(blocks, output_path)
             return output_path
         if target_ext == "docx":
+            from docx import Document as DocxDocument
             doc = DocxDocument()
             for b in blocks:
                 if b["type"] == "heading":

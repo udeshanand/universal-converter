@@ -54,7 +54,7 @@ async def health():
 
 
 if not FRONTEND_DIR.exists():
-    @app.get("/")
+    @app.api_route("/", methods=["GET", "HEAD"])
     async def root():
         return JSONResponse({"service": "uniconvert-api", "status": "ok", "docs": "/docs"})
 
