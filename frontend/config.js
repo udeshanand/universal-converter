@@ -2,5 +2,5 @@
 // e.g. "https://uniconvert-api.onrender.com"
 // Leave as "" for local development (same-origin FastAPI server).
 window.APP_CONFIG = {
-  API_BASE_URL: "",
+  API_BASE_URL: " https://universal-converter-4l4i.onrender.com",
 };
