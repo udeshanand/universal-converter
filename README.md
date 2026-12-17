@@ -71,3 +71,21 @@ Open http://127.0.0.1:8000 in your browser (keep `API_BASE_URL: ""` in `frontend
 cd D:\java\doc_conversion\backend
 .\.venv\Scripts\pytest.exe test_conversions.py -v
 ```
+
+---
+
+## CI/CD Setup (Deploy Only After GitHub CI Passes)
+
+[`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml) runs `backend-ci` (pytest) and `frontend-ci` (JS syntax & `build.js` checks) on every push/PR to `main`, and triggers Render + Vercel **only if both pass**:
+
+1. **Render (Backend)**:
+   - Open your Render service → **Settings** → **Build & Deploy**:
+     - Set **Auto-Deploy** to **No** (so Render waits for GitHub CI).
+     - Copy the **Deploy Hook** URL.
+2. **Vercel (Frontend)**:
+   - Open your Vercel project → **Settings** → **Git** → **Deploy Hooks** → create a hook for `main` and copy the URL.
+   - *(Optional)* Under **Settings → Git → Ignored Build Step**, set `exit 0` or disable Git auto-deploy so Vercel only deploys when triggered by the Deploy Hook.
+3. **GitHub Repository Secrets**:
+   - Go to **GitHub Repo → Settings → Secrets and variables → Actions → New repository secret**:
+     - `RENDER_DEPLOY_HOOK_URL` = your Render Deploy Hook URL
+     - `VERCEL_DEPLOY_HOOK_URL` = your Vercel Deploy Hook URL
