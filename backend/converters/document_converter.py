@@ -1,6 +1,7 @@
 import html as html_lib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -180,33 +181,196 @@ def _html_to_blocks(html_text: str) -> List[Dict[str, Any]]:
     return blocks
 
 
+def _find_soffice() -> Optional[str]:
+    """Locate LibreOffice soffice binary if installed."""
+    for name in ("soffice", "libreoffice"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for win_path in (
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+    ):
+        if Path(win_path).exists():
+            return win_path
+    return None
+
+
+def _convert_with_libreoffice(input_path: Path, target_ext: str, output_path: Path) -> bool:
+    """Convert document using LibreOffice headless for high-fidelity layout preservation."""
+    soffice = _find_soffice()
+    if not soffice:
+        return False
+    try:
+        proc = subprocess.run(
+            [
+                soffice,
+                "--headless",
+                "--norestore",
+                "--convert-to",
+                target_ext,
+                "--outdir",
+                str(output_path.parent),
+                str(input_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        expected = output_path.parent / f"{input_path.stem}.{target_ext}"
+        if proc.returncode == 0 and expected.exists() and expected.stat().st_size > 0:
+            if expected != output_path:
+                expected.replace(output_path)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _clean_font_name(raw_font: str) -> str:
+    """Strip PDF subset prefix like 'ABCDEE+Calibri-Bold' -> 'Calibri'."""
+    name = raw_font.split("+", 1)[-1]
+    for suffix in ("-BoldItalic", "-BoldOblique", "-Bold", "-Italic", "-Oblique", "-Regular", ",Bold", ",Italic"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+    return name.strip() or "Calibri"
+
+
+def _bbox_inside_any(bbox: tuple, regions: List[tuple]) -> bool:
+    x0, y0, x1, y1 = bbox
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    return any(rx0 <= cx <= rx1 and ry0 <= cy <= ry1 for rx0, ry0, rx1, ry1 in regions)
+
+
 def _pdf_to_docx_lightweight(input_path: Path, output_path: Path) -> None:
-    """Low-memory PDF -> DOCX converter using PyMuPDF + python-docx (safe for 512MB containers)."""
+    """Low-memory rich PDF -> DOCX converter using PyMuPDF + python-docx (preserves fonts, colors, tables, images)."""
     import fitz
     from docx import Document as DocxDocument
-    from docx.shared import Inches
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Inches, Pt, RGBColor
 
     docx_doc = DocxDocument()
     with fitz.open(str(input_path)) as pdf_doc:
         for page_idx, page in enumerate(pdf_doc):
-            if page_idx > 0:
+            if page_idx == 0:
+                sec = docx_doc.sections[0]
+                sec.page_width = Pt(page.rect.width)
+                sec.page_height = Pt(page.rect.height)
+                sec.left_margin = Inches(0.6)
+                sec.right_margin = Inches(0.6)
+                sec.top_margin = Inches(0.55)
+                sec.bottom_margin = Inches(0.55)
+            else:
                 docx_doc.add_page_break()
 
-            blocks = page.get_text("blocks")
-            blocks.sort(key=lambda b: (round(b[1], 1), round(b[0], 1)))
-            has_text = False
-            for b in blocks:
-                if b[6] == 0:  # text block
-                    txt = (b[4] or "").strip()
-                    if txt:
-                        has_text = True
-                        docx_doc.add_paragraph(txt)
+            page_w = page.rect.width
+            table_regions: List[tuple] = []
+            items: List[tuple] = []  # (y0, x0, kind, payload)
 
-            # For scanned/image-only pages, embed a rendered page image
-            if not has_text:
+            # 1. Detect tables via PyMuPDF (no OpenCV required)
+            try:
+                tables = page.find_tables()
+                for tbl in tables:
+                    table_regions.append(tbl.bbox)
+                    rows = tbl.extract()
+                    if rows:
+                        items.append((tbl.bbox[1], tbl.bbox[0], "table", rows))
+            except Exception:
+                pass
+
+            # 2. Extract rich text blocks (outside table regions)
+            text_dict = page.get_text("dict")
+            for block in text_dict.get("blocks", []):
+                if block.get("type") != 0:
+                    continue
+                bbox = tuple(block.get("bbox", (0, 0, 0, 0)))
+                if table_regions and _bbox_inside_any(bbox, table_regions):
+                    continue
+                lines = block.get("lines", [])
+                if not lines:
+                    continue
+                items.append((bbox[1], bbox[0], "text_block", (bbox, lines)))
+
+            # 3. Extract embedded images in vertical reading order
+            seen_xrefs = set()
+            for img_info in page.get_image_info(xrefs=True):
+                xref = img_info.get("xref", 0)
+                if not xref or xref in seen_xrefs:
+                    continue
+                seen_xrefs.add(xref)
+                bbox = tuple(img_info.get("bbox", (0, 0, 0, 0)))
+                items.append((bbox[1], bbox[0], "image", (xref, bbox)))
+
+            items.sort(key=lambda it: (round(it[0], 1), round(it[1], 1)))
+            has_content = False
+
+            for _, _, kind, payload in items:
+                if kind == "table":
+                    rows = payload
+                    ncols = max(len(r) for r in rows)
+                    if ncols == 0:
+                        continue
+                    has_content = True
+                    word_tbl = docx_doc.add_table(rows=len(rows), cols=ncols)
+                    word_tbl.style = "Table Grid"
+                    for r_idx, row in enumerate(rows):
+                        for c_idx in range(ncols):
+                            val = row[c_idx] if c_idx < len(row) and row[c_idx] is not None else ""
+                            word_tbl.cell(r_idx, c_idx).text = str(val).strip()
+
+                elif kind == "text_block":
+                    bbox, lines = payload
+                    p = docx_doc.add_paragraph()
+                    p.paragraph_format.space_before = Pt(1)
+                    p.paragraph_format.space_after = Pt(3)
+
+                    # Detect approximate center/right alignment
+                    bx0, _, bx1, _ = bbox
+                    block_center = (bx0 + bx1) / 2
+                    if abs(block_center - page_w / 2) < 28 and (bx1 - bx0) < page_w * 0.72 and bx0 > page_w * 0.15:
+                        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    elif bx0 > page_w * 0.55 and bx1 > page_w * 0.8:
+                        p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+
+                    for l_idx, line in enumerate(lines):
+                        if l_idx > 0:
+                            p.add_run(" ")
+                        for span in line.get("spans", []):
+                            txt = span.get("text", "")
+                            if not txt:
+                                continue
+                            has_content = True
+                            run = p.add_run(txt)
+                            raw_font = span.get("font", "")
+                            run.font.name = _clean_font_name(raw_font)
+                            size = float(span.get("size", 11.0))
+                            run.font.size = Pt(max(6.0, min(72.0, size)))
+                            flags = int(span.get("flags", 0))
+                            run.bold = bool(flags & 16) or ("bold" in raw_font.lower())
+                            run.italic = bool(flags & 2) or ("italic" in raw_font.lower()) or ("oblique" in raw_font.lower())
+                            color_int = int(span.get("color", 0))
+                            if color_int != 0:
+                                r = (color_int >> 16) & 255
+                                g = (color_int >> 8) & 255
+                                b = color_int & 255
+                                run.font.color.rgb = RGBColor(r, g, b)
+
+                elif kind == "image":
+                    xref, bbox = payload
+                    try:
+                        img_data = pdf_doc.extract_image(xref)
+                        img_bytes = img_data.get("image")
+                        if img_bytes:
+                            has_content = True
+                            w_pts = max(36.0, min(page_w - 72.0, bbox[2] - bbox[0]))
+                            docx_doc.add_picture(io.BytesIO(img_bytes), width=Pt(w_pts))
+                    except Exception:
+                        pass
+
+            # Scanned PDF fallback (no extractable text or images)
+            if not has_content:
                 pix = page.get_pixmap(dpi=120)
-                img_stream = io.BytesIO(pix.tobytes("png"))
-                docx_doc.add_picture(img_stream, width=Inches(6.0))
+                docx_doc.add_picture(io.BytesIO(pix.tobytes("png")), width=Inches(6.0))
 
     docx_doc.save(str(output_path))
 
@@ -295,10 +459,13 @@ def convert_document(
 
     # --- DOCX source ---
     if src_ext == "docx":
-        blocks = _docx_to_blocks(input_path)
         if target_ext == "pdf":
+            if _convert_with_libreoffice(input_path, "pdf", output_path):
+                return output_path
+            blocks = _docx_to_blocks(input_path)
             _render_paragraphs_to_pdf(blocks, output_path)
             return output_path
+        blocks = _docx_to_blocks(input_path)
         if target_ext == "txt":
             lines = []
             for b in blocks:
