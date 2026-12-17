@@ -29,7 +29,11 @@ from converters import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent
-FRONTEND_DIR = BASE_DIR.parent / "frontend"
+_CANDIDATE_OUT = BASE_DIR.parent / "frontend" / "out"
+_CANDIDATE_ROOT = BASE_DIR.parent / "frontend"
+FRONTEND_DIR = _CANDIDATE_OUT if (_CANDIDATE_OUT / "index.html").exists() else (
+    _CANDIDATE_ROOT if (_CANDIDATE_ROOT / "index.html").exists() else None
+)
 
 app = FastAPI(title="Universal File & Photo Converter API", version="1.0.0")
 
@@ -98,7 +102,7 @@ async def health():
     return {"status": "ok"}
 
 
-if not FRONTEND_DIR.exists():
+if FRONTEND_DIR is None:
     @app.api_route("/", methods=["GET", "HEAD"])
     async def root():
         return JSONResponse({"service": "uniconvert-api", "status": "ok", "docs": "/docs"})
@@ -244,5 +248,152 @@ async def convert_endpoint(
         raise HTTPException(status_code=500, detail=f"Conversion error: {exc}") from exc
 
 
-if FRONTEND_DIR.exists():
+async def _save_uploads(
+    files: List[UploadFile],
+    in_dir: Path,
+    allowed_exts: Optional[set] = None,
+) -> List[Path]:
+    """Validate extensions, enforce size/count limits, and save uploads safely."""
+    if not files:
+        raise HTTPException(status_code=400, detail="No files uploaded.")
+    if len(files) > MAX_FILES_PER_REQUEST:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Too many files. Maximum {MAX_FILES_PER_REQUEST} files per request.",
+        )
+
+    max_file_bytes = MAX_FILE_SIZE_MB * 1024 * 1024
+    max_total_bytes = MAX_TOTAL_SIZE_MB * 1024 * 1024
+    total_bytes = 0
+    saved: List[Path] = []
+
+    for idx, upload in enumerate(files):
+        filename = _sanitize_filename(upload.filename, idx)
+        src_ext = Path(filename).suffix.lower().lstrip(".")
+        valid_set = allowed_exts if allowed_exts is not None else FORMAT_REGISTRY["formats"]
+        if src_ext not in valid_set:
+            raise ValueError(f"Unsupported input file type: .{src_ext or 'unknown'}")
+
+        dest = in_dir / filename
+        if dest.exists():
+            dest = in_dir / f"{dest.stem}_{idx}{dest.suffix}"
+
+        file_bytes = 0
+        with open(dest, "wb") as f:
+            while chunk := await upload.read(CHUNK_SIZE):
+                file_bytes += len(chunk)
+                total_bytes += len(chunk)
+                if file_bytes > max_file_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"{filename} exceeds the {MAX_FILE_SIZE_MB} MB per-file limit.",
+                    )
+                if total_bytes > max_total_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Total upload exceeds the {MAX_TOTAL_SIZE_MB} MB limit.",
+                    )
+                f.write(chunk)
+
+        if file_bytes == 0:
+            raise ValueError(f"{filename} is empty.")
+        saved.append(dest)
+    return saved
+
+
+@app.post("/api/pdf/merge")
+async def pdf_merge_endpoint(request: Request, files: List[UploadFile] = File(...)):
+    _check_rate_limit(request)
+    work_dir = Path(tempfile.mkdtemp(prefix="ufc_merge_"))
+    in_dir = work_dir / "in"
+    out_dir = work_dir / "out"
+    in_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        from converters.document_converter import merge_pdfs
+        saved = await _save_uploads(files, in_dir, allowed_exts={"pdf"})
+        merged_path = out_dir / "merged.pdf"
+        merge_pdfs(saved, merged_path)
+        return FileResponse(
+            path=str(merged_path),
+            filename="merged.pdf",
+            media_type="application/pdf",
+            background=BackgroundTask(_cleanup_dir, work_dir),
+        )
+    except HTTPException:
+        _cleanup_dir(work_dir)
+        raise
+    except ValueError as exc:
+        _cleanup_dir(work_dir)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        _cleanup_dir(work_dir)
+        raise HTTPException(status_code=500, detail=f"PDF merge error: {exc}") from exc
+
+
+@app.post("/api/pdf/split")
+async def pdf_split_endpoint(
+    request: Request,
+    file: UploadFile = File(...),
+    pages: str = Form(...),
+):
+    _check_rate_limit(request)
+    work_dir = Path(tempfile.mkdtemp(prefix="ufc_split_"))
+    in_dir = work_dir / "in"
+    out_dir = work_dir / "out"
+    in_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        from converters.document_converter import split_pdf
+        saved = await _save_uploads([file], in_dir, allowed_exts={"pdf"})
+        out_path = out_dir / f"{saved[0].stem}_split.pdf"
+        split_pdf(saved[0], pages, out_path)
+        return FileResponse(
+            path=str(out_path),
+            filename=out_path.name,
+            media_type="application/pdf",
+            background=BackgroundTask(_cleanup_dir, work_dir),
+        )
+    except HTTPException:
+        _cleanup_dir(work_dir)
+        raise
+    except ValueError as exc:
+        _cleanup_dir(work_dir)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        _cleanup_dir(work_dir)
+        raise HTTPException(status_code=500, detail=f"PDF split error: {exc}") from exc
+
+
+@app.post("/api/pdf/compress")
+async def pdf_compress_endpoint(request: Request, file: UploadFile = File(...)):
+    _check_rate_limit(request)
+    work_dir = Path(tempfile.mkdtemp(prefix="ufc_cmp_"))
+    in_dir = work_dir / "in"
+    out_dir = work_dir / "out"
+    in_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        from converters.document_converter import compress_pdf
+        saved = await _save_uploads([file], in_dir, allowed_exts={"pdf"})
+        out_path = out_dir / f"{saved[0].stem}_compressed.pdf"
+        compress_pdf(saved[0], out_path)
+        return FileResponse(
+            path=str(out_path),
+            filename=out_path.name,
+            media_type="application/pdf",
+            background=BackgroundTask(_cleanup_dir, work_dir),
+        )
+    except HTTPException:
+        _cleanup_dir(work_dir)
+        raise
+    except ValueError as exc:
+        _cleanup_dir(work_dir)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        _cleanup_dir(work_dir)
+        raise HTTPException(status_code=500, detail=f"PDF compress error: {exc}") from exc
+
+
+if FRONTEND_DIR is not None:
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")

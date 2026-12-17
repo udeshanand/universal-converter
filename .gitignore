@@ -19,7 +19,10 @@ build/
 
 # Vercel & Frontend
 .vercel/
+.next/
+out/
 node_modules/
+next-env.d.ts
 
 # OS & Editor files
 .DS_Store

@@ -35,7 +35,7 @@ jobs:
         run: pytest test_conversions.py -v
 
   frontend-ci:
-    name: Frontend Checks (Node)
+    name: Frontend Build (Next.js)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -48,20 +48,15 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
 
-      - name: Verify JS syntax and build script
+      - name: Install dependencies & build Next.js
         env:
-          API_BASE_URL: "https://example.onrender.com"
+          NEXT_PUBLIC_API_BASE_URL: "https://example.onrender.com"
         run: |
-          node --check build.js
-          node --check app.js
-          node --check config.js
-          node build.js
-          grep -q "https://example.onrender.com" config.js
-          test -f index.html
-          test -f styles.css
-          test -f favicon.svg
-          test -f vercel.json
+          npm ci
+          npm run build
 
   deploy:
     name: Deploy to Render & Vercel

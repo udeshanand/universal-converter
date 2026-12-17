@@ -96,7 +96,6 @@ def test_api_endpoints(sample_files):
 
     res = client.get("/")
     assert res.status_code == 200
-    assert "UniConvert" in res.text
 
     fmt_res = client.get("/api/formats")
     assert fmt_res.status_code == 200
@@ -112,3 +111,41 @@ def test_api_endpoints(sample_files):
         )
     assert conv_res.status_code == 200
     assert len(conv_res.content) > 0
+
+
+def test_pdf_toolkit(sample_files):
+    client = TestClient(app)
+    out_dir = sample_files["dir"] / "pdf_tools"
+    out_dir.mkdir()
+
+    pdf1 = convert_file(sample_files["png"], "pdf", out_dir)
+    pdf2 = convert_file(sample_files["jpg"], "pdf", out_dir)
+
+    with open(pdf1, "rb") as f1, open(pdf2, "rb") as f2:
+        merge_res = client.post(
+            "/api/pdf/merge",
+            files=[
+                ("files", ("a.pdf", f1, "application/pdf")),
+                ("files", ("b.pdf", f2, "application/pdf")),
+            ],
+        )
+    assert merge_res.status_code == 200
+    merged_path = out_dir / "merged.pdf"
+    merged_path.write_bytes(merge_res.content)
+
+    with open(merged_path, "rb") as mf:
+        split_res = client.post(
+            "/api/pdf/split",
+            files={"file": ("merged.pdf", mf, "application/pdf")},
+            data={"pages": "1"},
+        )
+    assert split_res.status_code == 200
+    assert len(split_res.content) > 0
+
+    with open(merged_path, "rb") as mf:
+        cmp_res = client.post(
+            "/api/pdf/compress",
+            files={"file": ("merged.pdf", mf, "application/pdf")},
+        )
+    assert cmp_res.status_code == 200
+    assert len(cmp_res.content) > 0

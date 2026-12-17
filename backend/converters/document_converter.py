@@ -582,3 +582,81 @@ def convert_document(
             return output_path
 
     raise ValueError(f"Unsupported document conversion: {src_ext} -> {target_ext}")
+
+
+def merge_pdfs(input_paths: List[Path], output_path: Path) -> Path:
+    """Merge multiple PDF files into a single PDF."""
+    import fitz
+
+    if len(input_paths) < 2:
+        raise ValueError("Please upload at least 2 PDF files to merge.")
+
+    merged = fitz.open()
+    try:
+        for p in input_paths:
+            with fitz.open(str(p)) as src:
+                merged.insert_pdf(src)
+        merged.save(str(output_path), garbage=4, deflate=True)
+    finally:
+        merged.close()
+    return output_path
+
+
+def _parse_page_ranges(pages_spec: str, total_pages: int) -> List[int]:
+    """Parse 1-based page range string like '1-3, 5' into 0-based page indices."""
+    indices: List[int] = []
+    seen = set()
+    for part in pages_spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            pieces = part.split("-", 1)
+            start = int(pieces[0].strip())
+            end = int(pieces[1].strip())
+            if start < 1 or end > total_pages or start > end:
+                raise ValueError(f"Invalid page range '{part}' for {total_pages}-page PDF.")
+            for p in range(start - 1, end):
+                if p not in seen:
+                    seen.add(p)
+                    indices.append(p)
+        else:
+            page_num = int(part)
+            if page_num < 1 or page_num > total_pages:
+                raise ValueError(f"Page {page_num} is out of range (1–{total_pages}).")
+            if (page_num - 1) not in seen:
+                seen.add(page_num - 1)
+                indices.append(page_num - 1)
+    if not indices:
+        raise ValueError("No valid pages specified.")
+    return indices
+
+
+def split_pdf(input_path: Path, pages_spec: str, output_path: Path) -> Path:
+    """Extract specified 1-based pages/ranges from a PDF into a new PDF."""
+    import fitz
+
+    with fitz.open(str(input_path)) as src:
+        indices = _parse_page_ranges(pages_spec, len(src))
+        out = fitz.open()
+        try:
+            for idx in indices:
+                out.insert_pdf(src, from_page=idx, to_page=idx)
+            out.save(str(output_path), garbage=4, deflate=True)
+        finally:
+            out.close()
+    return output_path
+
+
+def compress_pdf(input_path: Path, output_path: Path) -> Path:
+    """Compress a PDF by deduplicating objects and deflating streams."""
+    import fitz
+
+    with fitz.open(str(input_path)) as src:
+        src.save(
+            str(output_path),
+            garbage=4,
+            deflate=True,
+            clean=True,
+        )
+    return output_path
