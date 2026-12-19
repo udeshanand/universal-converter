@@ -8,7 +8,7 @@ on:
 
 jobs:
   backend-ci:
-    name: Backend Tests (Python)
+    name: Backend Tests & Security (Python)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -22,20 +22,32 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: backend/requirements.txt
+          cache-dependency-path: backend/requirements-dev.txt
 
       - name: Install backend dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
 
-      - name: Run conversion & API tests
+      - name: Verify dependency consistency & audit
+        run: |
+          pip check
+          pip-audit -r requirements.txt
+
+      - name: Run conversion & security tests (render_free profile)
         env:
+          APP_PROFILE: "render_free"
           RENDER: "true"
-        run: pytest test_conversions.py -v
+        run: pytest -v
+
+      - name: Run conversion & security tests (full profile)
+        env:
+          APP_PROFILE: "full"
+          RENDER: "false"
+        run: pytest -v
 
   frontend-ci:
-    name: Frontend Build (Next.js)
+    name: Frontend Lint, Typecheck & Build (Next.js)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -51,11 +63,13 @@ jobs:
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Install dependencies & build Next.js
+      - name: Install dependencies, lint, typecheck & build
         env:
           NEXT_PUBLIC_API_BASE_URL: "https://example.onrender.com"
         run: |
           npm ci
+          npm run lint
+          npm run typecheck
           npm run build
 
   deploy:
@@ -68,20 +82,38 @@ jobs:
         env:
           RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
         run: |
-          if [ -n "$RENDER_DEPLOY_HOOK_URL" ]; then
-            curl -fsS -X POST "$RENDER_DEPLOY_HOOK_URL"
-            echo "Render deploy triggered."
-          else
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
             echo "RENDER_DEPLOY_HOOK_URL secret not set — skipping Render deploy hook."
+            exit 0
           fi
+          curl -fsS -X POST "$RENDER_DEPLOY_HOOK_URL"
+          echo "Render deploy triggered."
 
       - name: Trigger Vercel Frontend Deploy
         env:
           VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
         run: |
-          if [ -n "$VERCEL_DEPLOY_HOOK_URL" ]; then
-            curl -fsS -X POST "$VERCEL_DEPLOY_HOOK_URL"
-            echo "Vercel deploy triggered."
-          else
+          if [ -z "$VERCEL_DEPLOY_HOOK_URL" ]; then
             echo "VERCEL_DEPLOY_HOOK_URL secret not set — skipping Vercel deploy hook."
+            exit 0
           fi
+          curl -fsS -X POST "$VERCEL_DEPLOY_HOOK_URL"
+          echo "Vercel deploy triggered."
+
+      - name: Smoke check backend readiness (if configured)
+        env:
+          BACKEND_PUBLIC_URL: ${{ secrets.BACKEND_PUBLIC_URL }}
+        run: |
+          if [ -z "$BACKEND_PUBLIC_URL" ]; then
+            echo "BACKEND_PUBLIC_URL not set — skipping post-deploy readiness poll."
+            exit 0
+          fi
+          for i in $(seq 1 12); do
+            if curl -fsS "${BACKEND_PUBLIC_URL%/}/health/ready"; then
+              echo "Backend readiness verified."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Backend failed readiness check after deploy."
+          exit 1

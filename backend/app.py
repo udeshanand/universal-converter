@@ -1,18 +1,13 @@
-import gc
-import os
-import re
-import shutil
 import tempfile
-import time
-import zipfile
-from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Deque, Dict, List, Optional
+from typing import List, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
 from starlette.background import BackgroundTask
 
 try:
@@ -21,42 +16,129 @@ try:
 except ImportError:
     pass
 
+from admission import MetricsRegistry, PreParseAdmissionMiddleware, log_event
+from contracts import (
+    ApiError,
+    ConversionOptions,
+    OutputArtifact,
+    canonicalize_extension,
+    mime_for_extension,
+)
 from converters import (
-    FORMAT_REGISTRY,
+    ALL_SUPPORTED_INPUTS,
     IMAGE_EXTENSIONS,
-    convert_file,
-    convert_multiple_images_to_pdf,
+    build_registry,
+    get_supported_targets,
+)
+from execution import run_in_worker
+from settings import get_settings
+from workspace import JobWorkspace, sweep_orphan_workspaces
+
+settings = get_settings()
+metrics = MetricsRegistry()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    cleaned = sweep_orphan_workspaces(settings.orphan_ttl_seconds, metrics)
+    log_event("startup", profile=settings.app_profile, orphan_cleaned=cleaned)
+    yield
+    log_event("shutdown", **metrics.snapshot())
+
+
+app = FastAPI(
+    title="UniConvert Studio API",
+    version="2.0.0",
+    docs_url="/docs" if settings.expose_docs else None,
+    redoc_url="/redoc" if settings.expose_docs else None,
+    openapi_url="/openapi.json" if settings.expose_docs else None,
+    lifespan=lifespan,
 )
 
-BASE_DIR = Path(__file__).resolve().parent
-_CANDIDATE_OUT = BASE_DIR.parent / "frontend" / "out"
-_CANDIDATE_ROOT = BASE_DIR.parent / "frontend"
-FRONTEND_DIR = _CANDIDATE_OUT if (_CANDIDATE_OUT / "index.html").exists() else (
-    _CANDIDATE_ROOT if (_CANDIDATE_ROOT / "index.html").exists() else None
-)
 
-app = FastAPI(title="Universal File & Photo Converter API", version="1.0.0")
-
-allowed_origins_raw = os.getenv("ALLOWED_ORIGINS", "*")
-allowed_origins = [o.strip().rstrip("/") for o in allowed_origins_raw.split(",") if o.strip()]
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["Content-Disposition"],
-)
+def _request_id(request: Request) -> str:
+    return getattr(request.state, "request_id", "unknown")
 
 
-MAX_FILE_SIZE_MB = int(os.getenv("MAX_FILE_SIZE_MB", "25"))
-MAX_TOTAL_SIZE_MB = int(os.getenv("MAX_TOTAL_SIZE_MB", "50"))
-MAX_FILES_PER_REQUEST = int(os.getenv("MAX_FILES_PER_REQUEST", "20"))
-RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "30"))
-CHUNK_SIZE = 1024 * 1024  # 1 MB
+@app.exception_handler(ApiError)
+async def api_error_handler(request: Request, exc: ApiError):
+    req_id = _request_id(request)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": {
+                "code": exc.code,
+                "message": exc.message,
+                "requestId": req_id,
+                "field": exc.field,
+            },
+            "detail": exc.message,
+        },
+        headers={**exc.headers, "X-Request-Id": req_id},
+    )
 
-_rate_buckets: Dict[str, Deque[float]] = defaultdict(deque)
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError):
+    req_id = _request_id(request)
+    first = exc.errors()[0] if exc.errors() else {}
+    loc = first.get("loc") or []
+    field_name = str(loc[-1]) if loc else None
+    msg = str(first.get("msg", "Invalid request parameters."))
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": msg,
+                "requestId": req_id,
+                "field": field_name,
+            },
+            "detail": msg,
+        },
+        headers={"X-Request-Id": req_id},
+    )
+
+
+@app.exception_handler(ValidationError)
+async def pydantic_validation_error_handler(request: Request, exc: ValidationError):
+    req_id = _request_id(request)
+    first = exc.errors()[0] if exc.errors() else {}
+    loc = first.get("loc") or []
+    field_name = str(loc[-1]) if loc else None
+    msg = str(first.get("msg", "Invalid request parameters."))
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": msg,
+                "requestId": req_id,
+                "field": field_name,
+            },
+            "detail": msg,
+        },
+        headers={"X-Request-Id": req_id},
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_error_handler(request: Request, exc: Exception):
+    req_id = _request_id(request)
+    log_event("unhandled_exception", request_id=req_id, error_type=type(exc).__name__)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "error": {
+                "code": "INTERNAL_ERROR",
+                "message": "An unexpected internal error occurred.",
+                "requestId": req_id,
+                "field": None,
+            },
+            "detail": "An unexpected internal error occurred.",
+        },
+        headers={"X-Request-Id": req_id},
+    )
 
 
 @app.middleware("http")
@@ -65,36 +147,37 @@ async def add_security_headers(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if request.url.path.startswith(("/api/convert", "/api/pdf/", "/api/status", "/api/metrics")):
+        response.headers.setdefault("Cache-Control", "no-store")
+    req_id = getattr(request.state, "request_id", None)
+    if req_id:
+        response.headers.setdefault("X-Request-Id", req_id)
     return response
 
 
-def _check_rate_limit(request: Request) -> None:
-    forwarded = request.headers.get("x-forwarded-for", "")
-    client_ip = (forwarded.split(",")[0].strip() if forwarded else None) or (
-        request.client.host if request.client else "unknown"
+# PreParseAdmissionMiddleware runs inside CORSMiddleware so rejected responses still carry CORS headers
+app.add_middleware(PreParseAdmissionMiddleware, settings_provider=get_settings, metrics=metrics)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Accept"],
+    expose_headers=["Content-Disposition", "X-Request-Id", "Retry-After"],
+)
+
+
+def _artifact_response(artifact: OutputArtifact, workspace: JobWorkspace, request_id: str) -> FileResponse:
+    return FileResponse(
+        path=str(artifact.path),
+        filename=artifact.download_name,
+        media_type=artifact.media_type,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Request-Id": request_id,
+        },
+        background=BackgroundTask(workspace.cleanup),
     )
-    now = time.monotonic()
-    bucket = _rate_buckets[client_ip]
-    while bucket and now - bucket[0] > 60.0:
-        bucket.popleft()
-    if len(bucket) >= RATE_LIMIT_PER_MIN:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Rate limit exceeded ({RATE_LIMIT_PER_MIN} requests/minute). Please wait a moment.",
-        )
-    bucket.append(now)
-
-
-def _sanitize_filename(raw_name: Optional[str], idx: int) -> str:
-    base = Path(raw_name or f"file_{idx}").name
-    stem = re.sub(r"[^A-Za-z0-9._-]", "_", Path(base).stem)[:100] or f"file_{idx}"
-    ext = re.sub(r"[^A-Za-z0-9]", "", Path(base).suffix.lower().lstrip("."))[:12]
-    return f"{stem}.{ext}" if ext else stem
-
-
-def _cleanup_dir(path: Path) -> None:
-    shutil.rmtree(path, ignore_errors=True)
-    gc.collect()
 
 
 @app.get("/health")
@@ -102,22 +185,66 @@ async def health():
     return {"status": "ok"}
 
 
-if FRONTEND_DIR is None:
-    @app.api_route("/", methods=["GET", "HEAD"])
-    async def root():
-        return JSONResponse({"service": "uniconvert-api", "status": "ok", "docs": "/docs"})
+@app.get("/health/live")
+async def health_live():
+    return {"status": "ok"}
+
+
+@app.get("/health/ready")
+async def health_ready():
+    tmp_root = Path(tempfile.gettempdir())
+    if not tmp_root.exists():
+        return JSONResponse(status_code=503, content={"status": "unavailable", "reason": "scratch_missing"})
+    return {
+        "status": "ready",
+        "profile": settings.app_profile,
+        "active_jobs": metrics.active_jobs,
+    }
+
+
+@app.get("/api/status")
+async def api_status():
+    busy = metrics.active_jobs >= settings.max_concurrent_jobs
+    return JSONResponse(
+        content={
+            "status": "busy" if busy else "ready",
+            "active_jobs": metrics.active_jobs,
+            "max_concurrent_jobs": settings.max_concurrent_jobs,
+            "retry_after_seconds": 5 if busy else 0,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/metrics")
+async def api_metrics():
+    return JSONResponse(content=metrics.snapshot(), headers={"Cache-Control": "no-store"})
+
+
+@app.api_route("/", methods=["GET", "HEAD"])
+async def root():
+    return JSONResponse({"service": "uniconvert-api", "status": "ok", "version": "2.0.0"})
 
 
 @app.get("/api/formats")
 async def get_formats():
-    return {
-        **FORMAT_REGISTRY,
+    reg = build_registry(settings)
+    payload = {
+        **reg,
         "limits": {
-            "max_file_size_mb": MAX_FILE_SIZE_MB,
-            "max_total_size_mb": MAX_TOTAL_SIZE_MB,
-            "max_files": MAX_FILES_PER_REQUEST,
+            "max_file_size_mb": settings.max_file_size_mb,
+            "max_total_size_mb": settings.max_total_size_mb,
+            "max_files": settings.max_files_per_request,
+            "max_image_dimension": settings.max_image_dimension,
+            "max_image_pixels": settings.max_image_pixels,
+            "max_pdf_pages": settings.max_pdf_pages,
+            "max_pdf_dpi": settings.max_pdf_dpi,
+            "max_audio_duration_seconds": settings.max_audio_duration_seconds,
+            "max_video_duration_seconds": settings.max_video_duration_seconds,
+            "max_output_bytes": settings.max_output_bytes,
         },
     }
+    return JSONResponse(content=payload, headers={"Cache-Control": "public, max-age=60"})
 
 
 @app.post("/api/convert")
@@ -131,204 +258,147 @@ async def convert_endpoint(
     keep_aspect: bool = Form(True),
     dpi: int = Form(150),
     merge_images_pdf: bool = Form(False),
+    preserve_text_identifiers: bool = Form(True),
+    sheet_name: Optional[str] = Form(None),
 ):
-    _check_rate_limit(request)
+    req_id = _request_id(request)
+    target_ext = canonicalize_extension(target_format, field="target_format")
 
-    if not files:
-        raise HTTPException(status_code=400, detail="No files uploaded.")
-    if len(files) > MAX_FILES_PER_REQUEST:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Too many files. Maximum {MAX_FILES_PER_REQUEST} files per request.",
-        )
+    opts = ConversionOptions(
+        quality=quality if quality is not None else 90,
+        width=width,
+        height=height,
+        keep_aspect=keep_aspect,
+        dpi=dpi,
+        merge_images_pdf=merge_images_pdf,
+        preserve_text_identifiers=preserve_text_identifiers,
+        sheet_name=sheet_name,
+    ).enforce_settings(settings)
 
-    target_ext = re.sub(r"[^a-z0-9]", "", target_format.lower().lstrip("."))
-    max_file_bytes = MAX_FILE_SIZE_MB * 1024 * 1024
-    max_total_bytes = MAX_TOTAL_SIZE_MB * 1024 * 1024
-    total_bytes = 0
-
-    work_dir = Path(tempfile.mkdtemp(prefix="ufc_"))
-    in_dir = work_dir / "in"
-    out_dir = work_dir / "out"
-    in_dir.mkdir(parents=True, exist_ok=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    options = {
-        "quality": max(1, min(100, quality if quality is not None else 90)),
-        "width": width,
-        "height": height,
-        "keep_aspect": keep_aspect,
-        "dpi": max(50, min(600, dpi)),
-    }
+    reg = build_registry(settings)
+    allowed_inputs = set(reg["formats"].keys())
+    workspace = JobWorkspace(settings, metrics, req_id)
 
     try:
-        saved_inputs: List[Path] = []
-        for idx, upload in enumerate(files):
-            filename = _sanitize_filename(upload.filename, idx)
-            src_ext = Path(filename).suffix.lower().lstrip(".")
-            if src_ext not in FORMAT_REGISTRY["formats"]:
-                raise ValueError(f"Unsupported input file type: .{src_ext or 'unknown'}")
+        staged_files = await workspace.stage_uploads(files, allowed_exts=allowed_inputs)
 
-            dest = in_dir / filename
-            if dest.exists():
-                dest = in_dir / f"{dest.stem}_{idx}{dest.suffix}"
+        # Validate every staged input supports target_ext before running workers
+        for sf in staged_files:
+            allowed_targets = get_supported_targets(sf.ext, reg)
+            if target_ext not in allowed_targets:
+                raise ApiError(
+                    status_code=400,
+                    code="UNSUPPORTED_CONVERSION",
+                    message=f"Cannot convert .{sf.ext} to .{target_ext}.",
+                    field="target_format",
+                )
 
-            file_bytes = 0
-            with open(dest, "wb") as f:
-                while chunk := await upload.read(CHUNK_SIZE):
-                    file_bytes += len(chunk)
-                    total_bytes += len(chunk)
-                    if file_bytes > max_file_bytes:
-                        raise HTTPException(
-                            status_code=413,
-                            detail=f"{filename} exceeds the {MAX_FILE_SIZE_MB} MB per-file limit.",
-                        )
-                    if total_bytes > max_total_bytes:
-                        raise HTTPException(
-                            status_code=413,
-                            detail=f"Total upload exceeds the {MAX_TOTAL_SIZE_MB} MB limit.",
-                        )
-                    f.write(chunk)
-
-            if file_bytes == 0:
-                raise ValueError(f"{filename} is empty.")
-            saved_inputs.append(dest)
-
-        # Special mode: merge multiple photos into one PDF
         if (
-            merge_images_pdf
+            opts.merge_images_pdf
             and target_ext == "pdf"
-            and len(saved_inputs) > 1
-            and all(p.suffix.lower().lstrip(".") in IMAGE_EXTENSIONS for p in saved_inputs)
+            and len(staged_files) > 1
+            and all(sf.ext in IMAGE_EXTENSIONS for sf in staged_files)
         ):
-            merged_pdf = out_dir / "merged_images.pdf"
-            convert_multiple_images_to_pdf(saved_inputs, merged_pdf, options)
-            return FileResponse(
-                path=str(merged_pdf),
-                filename="merged_images.pdf",
-                media_type="application/pdf",
-                background=BackgroundTask(_cleanup_dir, work_dir),
+            out_path = workspace.allocate_output_path("pdf")
+            actual_out = await run_in_worker(
+                workspace.root,
+                {
+                    "action": "merge_images_pdf",
+                    "input_paths": [str(sf.staged_path) for sf in staged_files],
+                    "output_path": str(out_path),
+                    "options": opts.model_dump(),
+                },
+                settings,
+                req_id,
+            )
+            artifact = OutputArtifact(
+                path=actual_out,
+                download_name="merged_images.pdf",
+                archive_name="merged_images.pdf",
+                ext="pdf",
+                media_type=mime_for_extension("pdf"),
+                size_bytes=actual_out.stat().st_size,
+            )
+            metrics.conversions_succeeded += 1
+            log_event("conversion_succeeded", request_id=req_id, target="pdf", count=len(staged_files))
+            return _artifact_response(artifact, workspace, req_id)
+
+        artifacts: List[OutputArtifact] = []
+        for sf in staged_files:
+            allocated_out = workspace.allocate_output_path(target_ext)
+            actual_out = await run_in_worker(
+                workspace.root,
+                {
+                    "action": "convert",
+                    "input_paths": [str(sf.staged_path)],
+                    "output_path": str(allocated_out),
+                    "target_ext": target_ext,
+                    "options": opts.model_dump(),
+                },
+                settings,
+                req_id,
+            )
+            actual_ext = actual_out.suffix.lower().lstrip(".")
+            archive_name = workspace.unique_archive_name(sf.display_stem, actual_ext)
+            artifacts.append(
+                OutputArtifact(
+                    path=actual_out,
+                    download_name=archive_name,
+                    archive_name=archive_name,
+                    ext=actual_ext,
+                    media_type=mime_for_extension(actual_ext),
+                    size_bytes=actual_out.stat().st_size,
+                )
             )
 
-        converted_outputs: List[Path] = []
-        for inp in saved_inputs:
-            out_file = convert_file(inp, target_ext, out_dir, options)
-            converted_outputs.append(out_file)
+        if len(artifacts) == 1:
+            metrics.conversions_succeeded += 1
+            log_event("conversion_succeeded", request_id=req_id, target=artifacts[0].ext, count=1)
+            return _artifact_response(artifacts[0], workspace, req_id)
 
-        if len(converted_outputs) == 1:
-            result_path = converted_outputs[0]
-            return FileResponse(
-                path=str(result_path),
-                filename=result_path.name,
-                media_type="application/octet-stream",
-                background=BackgroundTask(_cleanup_dir, work_dir),
-            )
+        zip_artifact = workspace.build_zip_artifact(artifacts, f"converted_{target_ext}.zip")
+        metrics.conversions_succeeded += 1
+        log_event("conversion_succeeded", request_id=req_id, target="zip", count=len(artifacts))
+        return _artifact_response(zip_artifact, workspace, req_id)
 
-        # Multiple files -> package as ZIP
-        zip_path = work_dir / f"converted_{target_ext}.zip"
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for out_file in converted_outputs:
-                zf.write(out_file, arcname=out_file.name)
-
-        return FileResponse(
-            path=str(zip_path),
-            filename=zip_path.name,
-            media_type="application/zip",
-            background=BackgroundTask(_cleanup_dir, work_dir),
-        )
-
-    except HTTPException:
-        _cleanup_dir(work_dir)
-        raise
-    except ValueError as exc:
-        _cleanup_dir(work_dir)
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        _cleanup_dir(work_dir)
-        raise HTTPException(status_code=500, detail=f"Conversion error: {exc}") from exc
-
-
-async def _save_uploads(
-    files: List[UploadFile],
-    in_dir: Path,
-    allowed_exts: Optional[set] = None,
-) -> List[Path]:
-    """Validate extensions, enforce size/count limits, and save uploads safely."""
-    if not files:
-        raise HTTPException(status_code=400, detail="No files uploaded.")
-    if len(files) > MAX_FILES_PER_REQUEST:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Too many files. Maximum {MAX_FILES_PER_REQUEST} files per request.",
-        )
-
-    max_file_bytes = MAX_FILE_SIZE_MB * 1024 * 1024
-    max_total_bytes = MAX_TOTAL_SIZE_MB * 1024 * 1024
-    total_bytes = 0
-    saved: List[Path] = []
-
-    for idx, upload in enumerate(files):
-        filename = _sanitize_filename(upload.filename, idx)
-        src_ext = Path(filename).suffix.lower().lstrip(".")
-        valid_set = allowed_exts if allowed_exts is not None else FORMAT_REGISTRY["formats"]
-        if src_ext not in valid_set:
-            raise ValueError(f"Unsupported input file type: .{src_ext or 'unknown'}")
-
-        dest = in_dir / filename
-        if dest.exists():
-            dest = in_dir / f"{dest.stem}_{idx}{dest.suffix}"
-
-        file_bytes = 0
-        with open(dest, "wb") as f:
-            while chunk := await upload.read(CHUNK_SIZE):
-                file_bytes += len(chunk)
-                total_bytes += len(chunk)
-                if file_bytes > max_file_bytes:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"{filename} exceeds the {MAX_FILE_SIZE_MB} MB per-file limit.",
-                    )
-                if total_bytes > max_total_bytes:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"Total upload exceeds the {MAX_TOTAL_SIZE_MB} MB limit.",
-                    )
-                f.write(chunk)
-
-        if file_bytes == 0:
-            raise ValueError(f"{filename} is empty.")
-        saved.append(dest)
-    return saved
+        metrics.conversions_failed += 1
+        workspace.cleanup()
+        log_event("conversion_failed", request_id=req_id, error_type=type(exc).__name__)
+        raise
 
 
 @app.post("/api/pdf/merge")
 async def pdf_merge_endpoint(request: Request, files: List[UploadFile] = File(...)):
-    _check_rate_limit(request)
-    work_dir = Path(tempfile.mkdtemp(prefix="ufc_merge_"))
-    in_dir = work_dir / "in"
-    out_dir = work_dir / "out"
-    in_dir.mkdir(parents=True, exist_ok=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    req_id = _request_id(request)
+    workspace = JobWorkspace(settings, metrics, req_id)
     try:
-        from converters.document_converter import merge_pdfs
-        saved = await _save_uploads(files, in_dir, allowed_exts={"pdf"})
-        merged_path = out_dir / "merged.pdf"
-        merge_pdfs(saved, merged_path)
-        return FileResponse(
-            path=str(merged_path),
-            filename="merged.pdf",
-            media_type="application/pdf",
-            background=BackgroundTask(_cleanup_dir, work_dir),
+        staged = await workspace.stage_uploads(files, allowed_exts={"pdf"}, min_files=2)
+        out_path = workspace.allocate_output_path("pdf")
+        actual_out = await run_in_worker(
+            workspace.root,
+            {
+                "action": "pdf_merge",
+                "input_paths": [str(sf.staged_path) for sf in staged],
+                "output_path": str(out_path),
+            },
+            settings,
+            req_id,
         )
-    except HTTPException:
-        _cleanup_dir(work_dir)
+        artifact = OutputArtifact(
+            path=actual_out,
+            download_name="merged.pdf",
+            archive_name="merged.pdf",
+            ext="pdf",
+            media_type=mime_for_extension("pdf"),
+            size_bytes=actual_out.stat().st_size,
+        )
+        metrics.conversions_succeeded += 1
+        return _artifact_response(artifact, workspace, req_id)
+    except Exception:
+        metrics.conversions_failed += 1
+        workspace.cleanup()
         raise
-    except ValueError as exc:
-        _cleanup_dir(work_dir)
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        _cleanup_dir(work_dir)
-        raise HTTPException(status_code=500, detail=f"PDF merge error: {exc}") from exc
 
 
 @app.post("/api/pdf/split")
@@ -337,63 +407,68 @@ async def pdf_split_endpoint(
     file: UploadFile = File(...),
     pages: str = Form(...),
 ):
-    _check_rate_limit(request)
-    work_dir = Path(tempfile.mkdtemp(prefix="ufc_split_"))
-    in_dir = work_dir / "in"
-    out_dir = work_dir / "out"
-    in_dir.mkdir(parents=True, exist_ok=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    req_id = _request_id(request)
+    workspace = JobWorkspace(settings, metrics, req_id)
     try:
-        from converters.document_converter import split_pdf
-        saved = await _save_uploads([file], in_dir, allowed_exts={"pdf"})
-        out_path = out_dir / f"{saved[0].stem}_split.pdf"
-        split_pdf(saved[0], pages, out_path)
-        return FileResponse(
-            path=str(out_path),
-            filename=out_path.name,
-            media_type="application/pdf",
-            background=BackgroundTask(_cleanup_dir, work_dir),
+        staged = await workspace.stage_uploads([file], allowed_exts={"pdf"}, min_files=1, max_files=1)
+        out_path = workspace.allocate_output_path("pdf")
+        actual_out = await run_in_worker(
+            workspace.root,
+            {
+                "action": "pdf_split",
+                "input_paths": [str(staged[0].staged_path)],
+                "output_path": str(out_path),
+                "pages": pages,
+            },
+            settings,
+            req_id,
         )
-    except HTTPException:
-        _cleanup_dir(work_dir)
+        dl_name = workspace.unique_archive_name(f"{staged[0].display_stem}_split", "pdf")
+        artifact = OutputArtifact(
+            path=actual_out,
+            download_name=dl_name,
+            archive_name=dl_name,
+            ext="pdf",
+            media_type=mime_for_extension("pdf"),
+            size_bytes=actual_out.stat().st_size,
+        )
+        metrics.conversions_succeeded += 1
+        return _artifact_response(artifact, workspace, req_id)
+    except Exception:
+        metrics.conversions_failed += 1
+        workspace.cleanup()
         raise
-    except ValueError as exc:
-        _cleanup_dir(work_dir)
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        _cleanup_dir(work_dir)
-        raise HTTPException(status_code=500, detail=f"PDF split error: {exc}") from exc
 
 
 @app.post("/api/pdf/compress")
 async def pdf_compress_endpoint(request: Request, file: UploadFile = File(...)):
-    _check_rate_limit(request)
-    work_dir = Path(tempfile.mkdtemp(prefix="ufc_cmp_"))
-    in_dir = work_dir / "in"
-    out_dir = work_dir / "out"
-    in_dir.mkdir(parents=True, exist_ok=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    req_id = _request_id(request)
+    workspace = JobWorkspace(settings, metrics, req_id)
     try:
-        from converters.document_converter import compress_pdf
-        saved = await _save_uploads([file], in_dir, allowed_exts={"pdf"})
-        out_path = out_dir / f"{saved[0].stem}_compressed.pdf"
-        compress_pdf(saved[0], out_path)
-        return FileResponse(
-            path=str(out_path),
-            filename=out_path.name,
-            media_type="application/pdf",
-            background=BackgroundTask(_cleanup_dir, work_dir),
+        staged = await workspace.stage_uploads([file], allowed_exts={"pdf"}, min_files=1, max_files=1)
+        out_path = workspace.allocate_output_path("pdf")
+        actual_out = await run_in_worker(
+            workspace.root,
+            {
+                "action": "pdf_compress",
+                "input_paths": [str(staged[0].staged_path)],
+                "output_path": str(out_path),
+            },
+            settings,
+            req_id,
         )
-    except HTTPException:
-        _cleanup_dir(work_dir)
+        dl_name = workspace.unique_archive_name(f"{staged[0].display_stem}_compressed", "pdf")
+        artifact = OutputArtifact(
+            path=actual_out,
+            download_name=dl_name,
+            archive_name=dl_name,
+            ext="pdf",
+            media_type=mime_for_extension("pdf"),
+            size_bytes=actual_out.stat().st_size,
+        )
+        metrics.conversions_succeeded += 1
+        return _artifact_response(artifact, workspace, req_id)
+    except Exception:
+        metrics.conversions_failed += 1
+        workspace.cleanup()
         raise
-    except ValueError as exc:
-        _cleanup_dir(work_dir)
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        _cleanup_dir(work_dir)
-        raise HTTPException(status_code=500, detail=f"PDF compress error: {exc}") from exc
-
-
-if FRONTEND_DIR is not None:
-    app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")

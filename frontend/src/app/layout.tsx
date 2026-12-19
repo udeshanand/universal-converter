@@ -1,17 +1,10 @@
 import type { Metadata } from "next";
-import { Plus_Jakarta_Sans } from "next/font/google";
 import "./globals.css";
 
-const jakarta = Plus_Jakarta_Sans({
-  subsets: ["latin"],
-  variable: "--font-jakarta",
-  weight: ["400", "500", "600", "700", "800"],
-});
-
 export const metadata: Metadata = {
-  title: "UniConvert Studio — Universal File, Photo & PDF Converter",
+  title: "UniConvert Studio — File, Photo & PDF Converter",
   description:
-    "Convert PDF to Word, Word to PDF, photos, spreadsheets, and media securely with zero permanent storage.",
+    "Convert images and PDFs locally in your browser, or process documents, spreadsheets, and media through temporary, auto-cleaned server workspaces.",
 };
 
 export default function RootLayout({
@@ -20,8 +13,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className={`${jakarta.variable} dark`}>
-      <body className="font-sans antialiased bg-slate-50 text-slate-900 dark:bg-[#070b16] dark:text-slate-100 transition-colors">
+    <html lang="en" className="dark">
+      <body className="font-sans antialiased bg-slate-50 text-slate-900 dark:bg-[#0b1120] dark:text-slate-100 transition-colors">
         {children}
       </body>
     </html>

@@ -1,24 +1,39 @@
 import html as html_lib
 import io
-import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import nh3
+import pymupdf
 
-DOCUMENT_EXTENSIONS = {"pdf", "docx", "txt", "md", "html", "htm"}
+from settings import Settings, get_settings
 
-DOCUMENT_TARGETS_BY_SRC = {
-    "pdf": ["docx", "txt", "md", "html", "png", "jpg"],
-    "docx": ["pdf", "txt", "md", "html"],
-    "txt": ["pdf", "docx", "md", "html"],
-    "md": ["pdf", "docx", "html", "txt"],
-    "html": ["pdf", "docx", "md", "txt"],
-    "htm": ["pdf", "docx", "md", "txt"],
+_ALLOWED_HTML_TAGS = {
+    "a", "abbr", "b", "blockquote", "br", "code", "dd", "del", "div", "dl", "dt",
+    "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "li", "ol", "p", "pre",
+    "s", "span", "strong", "sub", "sup", "table", "tbody", "td", "th", "thead",
+    "tr", "u", "ul",
 }
+_ALLOWED_HTML_ATTRS = {
+    "a": {"href", "title"},
+    "td": {"colspan", "rowspan"},
+    "th": {"colspan", "rowspan"},
+}
+
+
+def sanitize_html_fragment(raw_html: str) -> str:
+    """Strip scripts, event handlers, and unsafe URLs from generated HTML."""
+    return nh3.clean(
+        raw_html,
+        tags=_ALLOWED_HTML_TAGS,
+        attributes=_ALLOWED_HTML_ATTRS,
+        url_schemes={"http", "https", "mailto"},
+    )
 
 
 def _render_paragraphs_to_pdf(blocks: List[Dict[str, Any]], output_path: Path) -> None:
@@ -108,26 +123,34 @@ def _render_paragraphs_to_pdf(blocks: List[Dict[str, Any]], output_path: Path) -
 
 
 def _docx_to_blocks(input_path: Path) -> List[Dict[str, Any]]:
+    """Extract DOCX paragraphs and tables in their original body order."""
     from docx import Document as DocxDocument
+    from docx.oxml.table import CT_Tbl
+    from docx.oxml.text.paragraph import CT_P
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
     docx_doc = DocxDocument(str(input_path))
     blocks: List[Dict[str, Any]] = []
 
-    for para in docx_doc.paragraphs:
-        text = para.text
-        style_name = (para.style.name or "").lower() if para.style else ""
-        if "heading 1" in style_name or style_name == "title":
-            blocks.append({"type": "heading", "level": 1, "text": text})
-        elif "heading 2" in style_name:
-            blocks.append({"type": "heading", "level": 2, "text": text})
-        elif "heading" in style_name:
-            blocks.append({"type": "heading", "level": 3, "text": text})
-        else:
-            blocks.append({"type": "paragraph", "text": text})
-
-    for table in docx_doc.tables:
-        rows = [[cell.text.strip() for cell in row.cells] for row in table.rows]
-        if rows:
-            blocks.append({"type": "table", "rows": rows})
+    for child in docx_doc.element.body.iterchildren():
+        if isinstance(child, CT_P):
+            para = Paragraph(child, docx_doc)
+            text = para.text
+            style_name = (para.style.name or "").lower() if para.style else ""
+            if "heading 1" in style_name or style_name == "title":
+                blocks.append({"type": "heading", "level": 1, "text": text})
+            elif "heading 2" in style_name:
+                blocks.append({"type": "heading", "level": 2, "text": text})
+            elif "heading" in style_name:
+                blocks.append({"type": "heading", "level": 3, "text": text})
+            else:
+                blocks.append({"type": "paragraph", "text": text})
+        elif isinstance(child, CT_Tbl):
+            table = Table(child, docx_doc)
+            rows = [[cell.text.strip() for cell in row.cells] for row in table.rows]
+            if rows:
+                blocks.append({"type": "table", "rows": rows})
 
     return blocks
 
@@ -157,11 +180,33 @@ def _markdown_to_docx(md_text: str, output_path: Path) -> None:
 
 
 def _html_to_blocks(html_text: str) -> List[Dict[str, Any]]:
+    """Extract headings, paragraphs, list items, tables, and leaf divs in order."""
     from bs4 import BeautifulSoup
+
     soup = BeautifulSoup(html_text, "lxml")
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+
     blocks: List[Dict[str, Any]] = []
     body = soup.body or soup
-    for el in body.find_all(["h1", "h2", "h3", "h4", "p", "li", "pre"], recursive=True):
+    block_tags = {"h1", "h2", "h3", "h4", "p", "li", "pre", "table", "div"}
+
+    for el in body.find_all(list(block_tags), recursive=True):
+        if el.find_parent("table") is not None and el.name != "table":
+            continue
+        if el.name == "table":
+            rows = []
+            for tr in el.find_all("tr"):
+                cells = [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
+                if cells:
+                    rows.append(cells)
+            if rows:
+                blocks.append({"type": "table", "rows": rows})
+            continue
+        if el.name == "div":
+            # Only emit div text if it doesn't wrap other extracted block elements
+            if el.find(["h1", "h2", "h3", "h4", "p", "li", "pre", "table", "div"]):
+                continue
         txt = el.get_text(" ", strip=True)
         if not txt:
             continue
@@ -174,6 +219,7 @@ def _html_to_blocks(html_text: str) -> List[Dict[str, Any]]:
         else:
             prefix = "• " if el.name == "li" else ""
             blocks.append({"type": "paragraph", "text": f"{prefix}{txt}"})
+
     if not blocks:
         plain = soup.get_text("\n", strip=True)
         for line in plain.splitlines():
@@ -196,17 +242,29 @@ def _find_soffice() -> Optional[str]:
     return None
 
 
-def _convert_with_libreoffice(input_path: Path, target_ext: str, output_path: Path) -> bool:
-    """Convert document using LibreOffice headless for high-fidelity layout preservation."""
+def _convert_with_libreoffice(
+    input_path: Path,
+    target_ext: str,
+    output_path: Path,
+    settings: Settings,
+) -> bool:
+    """Convert document using LibreOffice headless with an isolated user profile."""
+    if not settings.enable_office:
+        return False
     soffice = _find_soffice()
     if not soffice:
         return False
+
+    profile_dir = Path(tempfile.mkdtemp(prefix="ufc_lo_"))
     try:
+        profile_uri = profile_dir.as_uri()
         proc = subprocess.run(
             [
                 soffice,
                 "--headless",
                 "--norestore",
+                "--nolockcheck",
+                f"-env:UserInstallation={profile_uri}",
                 "--convert-to",
                 target_ext,
                 "--outdir",
@@ -215,7 +273,7 @@ def _convert_with_libreoffice(input_path: Path, target_ext: str, output_path: Pa
             ],
             capture_output=True,
             text=True,
-            timeout=90,
+            timeout=min(90, settings.job_deadline_seconds),
         )
         expected = output_path.parent / f"{input_path.stem}.{target_ext}"
         if proc.returncode == 0 and expected.exists() and expected.stat().st_size > 0:
@@ -224,6 +282,8 @@ def _convert_with_libreoffice(input_path: Path, target_ext: str, output_path: Pa
             return True
     except Exception:
         pass
+    finally:
+        shutil.rmtree(profile_dir, ignore_errors=True)
     return False
 
 
@@ -242,15 +302,34 @@ def _bbox_inside_any(bbox: tuple, regions: List[tuple]) -> bool:
     return any(rx0 <= cx <= rx1 and ry0 <= cy <= ry1 for rx0, ry0, rx1, ry1 in regions)
 
 
-def _pdf_to_docx_lightweight(input_path: Path, output_path: Path) -> None:
-    """Low-memory rich PDF -> DOCX converter using PyMuPDF + python-docx (preserves fonts, colors, tables, images)."""
-    import fitz
+def _check_pdf_page_budget(pdf_doc: pymupdf.Document, settings: Settings) -> int:
+    count = len(pdf_doc)
+    if count == 0:
+        raise ValueError("PDF has no pages.")
+    if count > settings.max_pdf_pages:
+        raise ValueError(f"PDF has {count} pages, exceeding the {settings.max_pdf_pages}-page limit.")
+    return count
+
+
+def _check_pixmap_budget(page: pymupdf.Page, dpi: int, settings: Settings) -> None:
+    scale = dpi / 72.0
+    est_w = int(page.rect.width * scale)
+    est_h = int(page.rect.height * scale)
+    if est_w * est_h > settings.max_pdf_page_pixels:
+        raise ValueError(
+            f"Rendered page size ({est_w}x{est_h}) exceeds the {settings.max_pdf_page_pixels:,} pixel limit."
+        )
+
+
+def _pdf_to_docx_lightweight(input_path: Path, output_path: Path, settings: Settings) -> None:
+    """Low-memory rich PDF -> DOCX converter using PyMuPDF + python-docx."""
     from docx import Document as DocxDocument
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Inches, Pt, RGBColor
 
     docx_doc = DocxDocument()
-    with fitz.open(str(input_path)) as pdf_doc:
+    with pymupdf.open(str(input_path)) as pdf_doc:
+        _check_pdf_page_budget(pdf_doc, settings)
         for page_idx, page in enumerate(pdf_doc):
             if page_idx == 0:
                 sec = docx_doc.sections[0]
@@ -265,9 +344,8 @@ def _pdf_to_docx_lightweight(input_path: Path, output_path: Path) -> None:
 
             page_w = page.rect.width
             table_regions: List[tuple] = []
-            items: List[tuple] = []  # (y0, x0, kind, payload)
+            items: List[tuple] = []
 
-            # 1. Detect tables via PyMuPDF (no OpenCV required)
             try:
                 tables = page.find_tables()
                 for tbl in tables:
@@ -278,7 +356,6 @@ def _pdf_to_docx_lightweight(input_path: Path, output_path: Path) -> None:
             except Exception:
                 pass
 
-            # 2. Extract rich text blocks (outside table regions)
             text_dict = page.get_text("dict")
             for block in text_dict.get("blocks", []):
                 if block.get("type") != 0:
@@ -291,7 +368,6 @@ def _pdf_to_docx_lightweight(input_path: Path, output_path: Path) -> None:
                     continue
                 items.append((bbox[1], bbox[0], "text_block", (bbox, lines)))
 
-            # 3. Extract embedded images in vertical reading order
             seen_xrefs = set()
             for img_info in page.get_image_info(xrefs=True):
                 xref = img_info.get("xref", 0)
@@ -324,7 +400,6 @@ def _pdf_to_docx_lightweight(input_path: Path, output_path: Path) -> None:
                     p.paragraph_format.space_before = Pt(1)
                     p.paragraph_format.space_after = Pt(3)
 
-                    # Detect approximate center/right alignment
                     bx0, _, bx1, _ = bbox
                     block_center = (bx0 + bx1) / 2
                     if abs(block_center - page_w / 2) < 28 and (bx1 - bx0) < page_w * 0.72 and bx0 > page_w * 0.15:
@@ -367,22 +442,21 @@ def _pdf_to_docx_lightweight(input_path: Path, output_path: Path) -> None:
                     except Exception:
                         pass
 
-            # Scanned PDF fallback (no extractable text or images)
             if not has_content:
+                _check_pixmap_budget(page, 120, settings)
                 pix = page.get_pixmap(dpi=120)
                 docx_doc.add_picture(io.BytesIO(pix.tobytes("png")), width=Inches(6.0))
 
     docx_doc.save(str(output_path))
 
 
-def _convert_pdf_to_docx_safe(input_path: Path, output_path: Path) -> None:
-    """Use lightweight converter on 512MB Render containers; pdf2docx subprocess elsewhere."""
-    low_mem = (
-        os.getenv("LOW_MEMORY_MODE", "").lower() == "true"
-        or os.getenv("RENDER", "").lower() == "true"
-    )
-    if low_mem:
-        _pdf_to_docx_lightweight(input_path, output_path)
+def _convert_pdf_to_docx_safe(input_path: Path, output_path: Path, settings: Settings) -> None:
+    """Use lightweight converter in low-memory mode; bounded pdf2docx subprocess elsewhere."""
+    with pymupdf.open(str(input_path)) as pdf_doc:
+        _check_pdf_page_budget(pdf_doc, settings)
+
+    if settings.low_memory_mode:
+        _pdf_to_docx_lightweight(input_path, output_path, settings)
         return
 
     script = (
@@ -397,14 +471,58 @@ def _convert_pdf_to_docx_safe(input_path: Path, output_path: Path) -> None:
             [sys.executable, "-c", script, str(input_path), str(output_path)],
             capture_output=True,
             text=True,
-            timeout=90,
+            timeout=min(90, settings.job_deadline_seconds),
         )
         if proc.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0:
             return
     except Exception:
         pass
 
-    _pdf_to_docx_lightweight(input_path, output_path)
+    _pdf_to_docx_lightweight(input_path, output_path, settings)
+
+
+def _blocks_to_txt(blocks: List[Dict[str, Any]]) -> str:
+    lines: List[str] = []
+    for b in blocks:
+        if b["type"] == "table":
+            lines.extend(["\t".join(r) for r in b["rows"]])
+        else:
+            lines.append(b["text"])
+    return "\n".join(lines)
+
+
+def _blocks_to_md(blocks: List[Dict[str, Any]]) -> str:
+    lines: List[str] = []
+    for b in blocks:
+        if b["type"] == "heading":
+            lines.append(f"{'#' * b['level']} {b['text']}")
+        elif b["type"] == "table":
+            rows = b["rows"]
+            if rows:
+                lines.append("| " + " | ".join(rows[0]) + " |")
+                lines.append("| " + " | ".join(["---"] * len(rows[0])) + " |")
+                for r in rows[1:]:
+                    lines.append("| " + " | ".join(r) + " |")
+        else:
+            lines.append(b["text"])
+    return "\n\n".join(lines)
+
+
+def _blocks_to_html(blocks: List[Dict[str, Any]]) -> str:
+    parts = ["<!DOCTYPE html><html><head><meta charset='utf-8'></head><body>"]
+    for b in blocks:
+        if b["type"] == "heading":
+            lvl = b["level"]
+            parts.append(f"<h{lvl}>{html_lib.escape(b['text'])}</h{lvl}>")
+        elif b["type"] == "table":
+            parts.append("<table border='1' cellspacing='0' cellpadding='6'>")
+            for r in b["rows"]:
+                parts.append("<tr>" + "".join(f"<td>{html_lib.escape(c)}</td>" for c in r) + "</tr>")
+            parts.append("</table>")
+        else:
+            parts.append(f"<p>{html_lib.escape(b['text'])}</p>")
+    parts.append("</body></html>")
+    return "\n".join(parts)
 
 
 def convert_document(
@@ -412,103 +530,72 @@ def convert_document(
     target_ext: str,
     output_path: Path,
     options: Optional[Dict[str, Any]] = None,
+    settings: Optional[Settings] = None,
 ) -> Path:
     """Convert documents between PDF, DOCX, TXT, MD, HTML, and page images."""
+    cfg = settings or get_settings()
     options = options or {}
     src_ext = input_path.suffix.lower().lstrip(".")
     target_ext = target_ext.lower().lstrip(".")
 
-    # --- PDF source ---
     if src_ext == "pdf":
         if target_ext == "docx":
-            _convert_pdf_to_docx_safe(input_path, output_path)
+            _convert_pdf_to_docx_safe(input_path, output_path, cfg)
             return output_path
 
         if target_ext in ("txt", "md", "html"):
-            import fitz
-            with fitz.open(str(input_path)) as pdf_doc:
+            with pymupdf.open(str(input_path)) as pdf_doc:
+                _check_pdf_page_budget(pdf_doc, cfg)
                 if target_ext == "html":
-                    pages_html = [page.get_text("html") for page in pdf_doc]
+                    pages_html = [sanitize_html_fragment(page.get_text("html")) for page in pdf_doc]
                     combined = "\n<hr/>\n".join(pages_html)
-                    output_path.write_text(combined, encoding="utf-8")
+                    output_path.write_text(
+                        f"<!DOCTYPE html><html><head><meta charset='utf-8'></head><body>{combined}</body></html>",
+                        encoding="utf-8",
+                    )
                 else:
                     pages_txt = [page.get_text("text") for page in pdf_doc]
                     output_path.write_text("\n\n".join(pages_txt), encoding="utf-8")
             return output_path
 
         if target_ext in ("png", "jpg", "jpeg"):
-            import fitz
-            dpi = int(options.get("dpi", 150))
+            dpi = max(50, min(cfg.max_pdf_dpi, int(options.get("dpi", 150))))
             fmt = "png" if target_ext == "png" else "jpeg"
-            with fitz.open(str(input_path)) as pdf_doc:
-                if len(pdf_doc) == 0:
-                    raise ValueError("PDF has no pages")
+            with pymupdf.open(str(input_path)) as pdf_doc:
+                _check_pdf_page_budget(pdf_doc, cfg)
                 if len(pdf_doc) == 1:
+                    _check_pixmap_budget(pdf_doc[0], dpi, cfg)
                     pix = pdf_doc[0].get_pixmap(dpi=dpi)
                     pix.save(str(output_path))
                     return output_path
-                # Multiple pages -> bundle into a ZIP archive
                 zip_path = output_path.with_suffix(".zip")
                 with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
                     for idx, page in enumerate(pdf_doc, start=1):
+                        _check_pixmap_budget(page, dpi, cfg)
                         pix = page.get_pixmap(dpi=dpi)
                         img_bytes = pix.tobytes(fmt)
                         ext = "png" if fmt == "png" else "jpg"
-                        zf.writestr(f"{input_path.stem}_page_{idx:03d}.{ext}", img_bytes)
+                        zf.writestr(f"page_{idx:03d}.{ext}", img_bytes)
                 return zip_path
 
-    # --- DOCX source ---
     if src_ext == "docx":
         if target_ext == "pdf":
-            if _convert_with_libreoffice(input_path, "pdf", output_path):
+            if _convert_with_libreoffice(input_path, "pdf", output_path, cfg):
                 return output_path
             blocks = _docx_to_blocks(input_path)
             _render_paragraphs_to_pdf(blocks, output_path)
             return output_path
         blocks = _docx_to_blocks(input_path)
         if target_ext == "txt":
-            lines = []
-            for b in blocks:
-                if b["type"] == "table":
-                    lines.extend(["\t".join(r) for r in b["rows"]])
-                else:
-                    lines.append(b["text"])
-            output_path.write_text("\n".join(lines), encoding="utf-8")
+            output_path.write_text(_blocks_to_txt(blocks), encoding="utf-8")
             return output_path
         if target_ext == "md":
-            lines = []
-            for b in blocks:
-                if b["type"] == "heading":
-                    lines.append(f"{'#' * b['level']} {b['text']}")
-                elif b["type"] == "table":
-                    rows = b["rows"]
-                    if rows:
-                        lines.append("| " + " | ".join(rows[0]) + " |")
-                        lines.append("| " + " | ".join(["---"] * len(rows[0])) + " |")
-                        for r in rows[1:]:
-                            lines.append("| " + " | ".join(r) + " |")
-                else:
-                    lines.append(b["text"])
-            output_path.write_text("\n\n".join(lines), encoding="utf-8")
+            output_path.write_text(_blocks_to_md(blocks), encoding="utf-8")
             return output_path
         if target_ext == "html":
-            parts = ["<!DOCTYPE html><html><head><meta charset='utf-8'></head><body>"]
-            for b in blocks:
-                if b["type"] == "heading":
-                    lvl = b["level"]
-                    parts.append(f"<h{lvl}>{html_lib.escape(b['text'])}</h{lvl}>")
-                elif b["type"] == "table":
-                    parts.append("<table border='1' cellspacing='0' cellpadding='6'>")
-                    for r in b["rows"]:
-                        parts.append("<tr>" + "".join(f"<td>{html_lib.escape(c)}</td>" for c in r) + "</tr>")
-                    parts.append("</table>")
-                else:
-                    parts.append(f"<p>{html_lib.escape(b['text'])}</p>")
-            parts.append("</body></html>")
-            output_path.write_text("\n".join(parts), encoding="utf-8")
+            output_path.write_text(_blocks_to_html(blocks), encoding="utf-8")
             return output_path
 
-    # --- TXT source ---
     if src_ext == "txt":
         text = input_path.read_text(encoding="utf-8", errors="replace")
         if target_ext == "pdf":
@@ -523,17 +610,20 @@ def convert_document(
             return output_path
         if target_ext == "html":
             escaped = "<br/>\n".join(html_lib.escape(line) for line in text.splitlines())
-            output_path.write_text(f"<!DOCTYPE html><html><head><meta charset='utf-8'></head><body><p>{escaped}</p></body></html>", encoding="utf-8")
+            output_path.write_text(
+                f"<!DOCTYPE html><html><head><meta charset='utf-8'></head><body><p>{escaped}</p></body></html>",
+                encoding="utf-8",
+            )
             return output_path
 
-    # --- MD source ---
     if src_ext == "md":
         import markdown as md_lib
         md_text = input_path.read_text(encoding="utf-8", errors="replace")
         if target_ext == "html":
-            body_html = md_lib.markdown(md_text, extensions=["tables", "fenced_code"])
+            raw_html = md_lib.markdown(md_text, extensions=["tables", "fenced_code"])
+            safe_html = sanitize_html_fragment(raw_html)
             output_path.write_text(
-                f"<!DOCTYPE html><html><head><meta charset='utf-8'></head><body>{body_html}</body></html>",
+                f"<!DOCTYPE html><html><head><meta charset='utf-8'></head><body>{safe_html}</body></html>",
                 encoding="utf-8",
             )
             return output_path
@@ -551,7 +641,6 @@ def convert_document(
             _render_paragraphs_to_pdf(blocks, output_path)
             return output_path
 
-    # --- HTML source ---
     if src_ext in ("html", "htm"):
         html_text = input_path.read_text(encoding="utf-8", errors="replace")
         blocks = _html_to_blocks(html_text)
@@ -564,37 +653,46 @@ def convert_document(
             for b in blocks:
                 if b["type"] == "heading":
                     doc.add_heading(b["text"], level=b["level"])
+                elif b["type"] == "table":
+                    rows = b["rows"]
+                    ncols = max(len(r) for r in rows)
+                    if ncols:
+                        tbl = doc.add_table(rows=len(rows), cols=ncols)
+                        for ri, row in enumerate(rows):
+                            for ci in range(ncols):
+                                tbl.cell(ri, ci).text = row[ci] if ci < len(row) else ""
                 else:
                     doc.add_paragraph(b["text"])
             doc.save(str(output_path))
             return output_path
         if target_ext == "txt":
-            output_path.write_text("\n".join(b["text"] for b in blocks), encoding="utf-8")
+            output_path.write_text(_blocks_to_txt(blocks), encoding="utf-8")
             return output_path
         if target_ext == "md":
-            lines = []
-            for b in blocks:
-                if b["type"] == "heading":
-                    lines.append(f"{'#' * b['level']} {b['text']}")
-                else:
-                    lines.append(b["text"])
-            output_path.write_text("\n\n".join(lines), encoding="utf-8")
+            output_path.write_text(_blocks_to_md(blocks), encoding="utf-8")
             return output_path
 
     raise ValueError(f"Unsupported document conversion: {src_ext} -> {target_ext}")
 
 
-def merge_pdfs(input_paths: List[Path], output_path: Path) -> Path:
-    """Merge multiple PDF files into a single PDF."""
-    import fitz
-
+def merge_pdfs(
+    input_paths: List[Path],
+    output_path: Path,
+    settings: Optional[Settings] = None,
+) -> Path:
+    """Merge multiple PDF files into a single PDF within page budgets."""
+    cfg = settings or get_settings()
     if len(input_paths) < 2:
         raise ValueError("Please upload at least 2 PDF files to merge.")
 
-    merged = fitz.open()
+    merged = pymupdf.open()
+    total_pages = 0
     try:
         for p in input_paths:
-            with fitz.open(str(p)) as src:
+            with pymupdf.open(str(p)) as src:
+                total_pages += len(src)
+                if total_pages > cfg.max_pdf_pages:
+                    raise ValueError(f"Combined PDF exceeds the {cfg.max_pdf_pages}-page limit.")
                 merged.insert_pdf(src)
         merged.save(str(output_path), garbage=4, deflate=True)
     finally:
@@ -602,8 +700,10 @@ def merge_pdfs(input_paths: List[Path], output_path: Path) -> Path:
     return output_path
 
 
-def _parse_page_ranges(pages_spec: str, total_pages: int) -> List[int]:
+def _parse_page_ranges(pages_spec: str, total_pages: int, max_pages: int) -> List[int]:
     """Parse 1-based page range string like '1-3, 5' into 0-based page indices."""
+    if len(pages_spec) > 500:
+        raise ValueError("Page range specification is too long.")
     indices: List[int] = []
     seen = set()
     for part in pages_spec.split(","):
@@ -620,6 +720,8 @@ def _parse_page_ranges(pages_spec: str, total_pages: int) -> List[int]:
                 if p not in seen:
                     seen.add(p)
                     indices.append(p)
+                    if len(indices) > max_pages:
+                        raise ValueError(f"Selected pages exceed the {max_pages}-page limit.")
         else:
             page_num = int(part)
             if page_num < 1 or page_num > total_pages:
@@ -627,18 +729,25 @@ def _parse_page_ranges(pages_spec: str, total_pages: int) -> List[int]:
             if (page_num - 1) not in seen:
                 seen.add(page_num - 1)
                 indices.append(page_num - 1)
+                if len(indices) > max_pages:
+                    raise ValueError(f"Selected pages exceed the {max_pages}-page limit.")
     if not indices:
         raise ValueError("No valid pages specified.")
     return indices
 
 
-def split_pdf(input_path: Path, pages_spec: str, output_path: Path) -> Path:
+def split_pdf(
+    input_path: Path,
+    pages_spec: str,
+    output_path: Path,
+    settings: Optional[Settings] = None,
+) -> Path:
     """Extract specified 1-based pages/ranges from a PDF into a new PDF."""
-    import fitz
-
-    with fitz.open(str(input_path)) as src:
-        indices = _parse_page_ranges(pages_spec, len(src))
-        out = fitz.open()
+    cfg = settings or get_settings()
+    with pymupdf.open(str(input_path)) as src:
+        _check_pdf_page_budget(src, cfg)
+        indices = _parse_page_ranges(pages_spec, len(src), cfg.max_pdf_pages)
+        out = pymupdf.open()
         try:
             for idx in indices:
                 out.insert_pdf(src, from_page=idx, to_page=idx)
@@ -648,15 +757,21 @@ def split_pdf(input_path: Path, pages_spec: str, output_path: Path) -> Path:
     return output_path
 
 
-def compress_pdf(input_path: Path, output_path: Path) -> Path:
-    """Compress a PDF by deduplicating objects and deflating streams."""
-    import fitz
-
-    with fitz.open(str(input_path)) as src:
+def compress_pdf(
+    input_path: Path,
+    output_path: Path,
+    settings: Optional[Settings] = None,
+) -> Path:
+    """Compress a PDF and keep original if structural rewrite increases size."""
+    cfg = settings or get_settings()
+    with pymupdf.open(str(input_path)) as src:
+        _check_pdf_page_budget(src, cfg)
         src.save(
             str(output_path),
             garbage=4,
             deflate=True,
             clean=True,
         )
+    if output_path.exists() and output_path.stat().st_size > input_path.stat().st_size:
+        shutil.copyfile(input_path, output_path)
     return output_path
